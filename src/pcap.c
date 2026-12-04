@@ -156,20 +156,20 @@ const char *pcap_strerror(pcap_status s)
   return "unknown error";
 }
 
-bool pcap_error_message(const pcap_reader *r, pcap_status s, char *out, size_t outlen)
+const char *pcap_error_message(const pcap_reader *r, pcap_status s, char out[static PCAP_MSG_LEN])
 {
   int n;
   if (r->frame == 0)
   {
-    n = snprintf(out, outlen, "%s", pcap_strerror(s));
+    n = snprintf(out, PCAP_MSG_LEN, "%s", pcap_strerror(s));
   }
   else
   {
-    n = snprintf(out, outlen, "%s at frame %" PRIu64, pcap_strerror(s), r->frame);
+    n = snprintf(out, PCAP_MSG_LEN, "%s at frame %" PRIu64, pcap_strerror(s), r->frame);
   }
   if (n < 0) // GCOVR_EXCL_START
   {
-    return false; // snprintf failed
+    out[0] = '\0'; // snprintf failed
   } // GCOVR_EXCL_STOP
-  return (size_t)n < outlen;
+  return out;
 }

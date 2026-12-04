@@ -4,7 +4,6 @@
  */
 #include "lab.h"
 
-#include <stdio.h>
 #include <string.h>
 
 /* ---------------- Ethernet ---------------- */
@@ -273,33 +272,55 @@ const char *cksum_str(cksum_status s)
 
 /* ---------------- Formatting ---------------- */
 
-/* true if snprintf wrote everything */
-static bool fits(int n, size_t outlen)
+/* Write v (0-255) in decimal at out, without leading zeros. Returns the digits written (1-3). */
+static size_t put_dec_u8(uint8_t v, char *out)
 {
-  if (n < 0) // GCOVR_EXCL_START
+  size_t k = 0;
+  if (v >= 100u)
   {
-    return false; // snprintf failed
-  } // GCOVR_EXCL_STOP
-  return (size_t)n < outlen;
+    out[k++] = (char)('0' + v / 100u);
+  }
+  if (v >= 10u)
+  {
+    out[k++] = (char)('0' + (v / 10u) % 10u);
+  }
+  out[k++] = (char)('0' + v % 10u);
+  return k;
 }
 
-bool fmt_mac(const uint8_t *mac, char *out, size_t outlen)
+const char *fmt_mac(const uint8_t mac[static 6], char out[static MAC_STR_LEN])
 {
-  int n = snprintf(out, outlen, "%02x:%02x:%02x:%02x:%02x:%02x",
-                   (unsigned)mac[0], (unsigned)mac[1], (unsigned)mac[2],
-                   (unsigned)mac[3], (unsigned)mac[4], (unsigned)mac[5]);
-  return fits(n, outlen);
+  static const char hex[] = "0123456789abcdef";
+  size_t k = 0;
+  for (size_t i = 0; i < 6; i++)
+  {
+    if (i > 0)
+    {
+      out[k++] = ':';
+    }
+    out[k++] = hex[mac[i] >> 4];
+    out[k++] = hex[mac[i] & 0x0fu];
+  }
+  out[k] = '\0'; /* k == 17 == MAC_STR_LEN - 1 */
+  return out;
 }
 
-bool fmt_ipv4(uint32_t addr, char *out, size_t outlen)
+const char *fmt_ipv4(uint32_t addr, char out[static IPV4_STR_LEN])
 {
-  int n = snprintf(out, outlen, "%u.%u.%u.%u",
-                   (unsigned)(addr >> 24), (unsigned)((addr >> 16) & 0xffu),
-                   (unsigned)((addr >> 8) & 0xffu), (unsigned)(addr & 0xffu));
-  return fits(n, outlen);
+  size_t k = 0;
+  for (int shift = 24; shift >= 0; shift -= 8)
+  {
+    if (shift != 24)
+    {
+      out[k++] = '.';
+    }
+    k += put_dec_u8((uint8_t)(addr >> shift), out + k);
+  }
+  out[k] = '\0'; /* k <= 4 * 3 + 3 == IPV4_STR_LEN - 1 */
+  return out;
 }
 
-bool fmt_tcp_flags(uint8_t flags, char *out, size_t outlen)
+const char *fmt_tcp_flags(uint8_t flags, char out[static TCP_FLAGS_STR_LEN])
 {
   static const struct
   {
@@ -309,24 +330,24 @@ bool fmt_tcp_flags(uint8_t flags, char *out, size_t outlen)
     {TCP_FIN, 'F'}, {TCP_SYN, 'S'}, {TCP_RST, 'R'}, {TCP_PSH, 'P'},
     {TCP_URG, 'U'}, {TCP_ECE, 'E'}, {TCP_CWR, 'W'},
   };
-  char buf[TCP_FLAGS_STR_LEN];
-  size_t k = 0;
 
   if (flags == 0)
   {
-    return fits(snprintf(out, outlen, "none"), outlen);
+    memcpy(out, "none", sizeof "none"); /* 5 <= TCP_FLAGS_STR_LEN */
+    return out;
   }
+  size_t k = 0;
   for (size_t i = 0; i < sizeof order / sizeof order[0]; i++)
   {
     if (flags & order[i].bit)
     {
-      buf[k++] = order[i].letter;
+      out[k++] = order[i].letter;
     }
   }
   if (flags & TCP_ACK)
   {
-    buf[k++] = '.';
+    out[k++] = '.';
   }
-  buf[k] = '\0'; /* k <= 8: seven letters and the dot */
-  return fits(snprintf(out, outlen, "%s", buf), outlen);
+  out[k] = '\0'; /* k <= 7 letters + '.' == TCP_FLAGS_STR_LEN - 1 */
+  return out;
 }

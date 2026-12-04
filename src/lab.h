@@ -6,16 +6,6 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/** * @brief Returns a greeting message.
- *
- * Starter-code function, not used by the program. Kept (with its test)
- * until a decision is made about removing starter code.
- * The string is allocated with malloc and should be freed by the caller.
- * @param name The name to include in the greeting.
- * @return A greeting string.
- */
-char* get_greeting(const char* restrict name);
-
 /* ======================================================================
  * Layer 1: the pcap reader.
  *
@@ -124,20 +114,23 @@ pcap_status pcap_next(pcap_reader *r, pcap_record *rec);
  */
 const char *pcap_strerror(pcap_status s);
 
+/** Size of the buffer pcap_error_message() writes, terminator included. */
+#define PCAP_MSG_LEN 128
+
 /**
  * @brief Write the full error message for main to print, e.g.
  * "record data runs past the end of the file at frame 13".
  *
  * The frame is taken from r->frame and left out when it is 0
- * (an error in the file header).
+ * (an error in the file header). Cannot fail: the longest reason plus
+ * " at frame " and a 20 digit frame number fits in PCAP_MSG_LEN.
  *
  * @param r the reader that returned s
  * @param s the status
- * @param out destination
- * @param outlen size of out
- * @return true if the whole message fit in out
+ * @param out a buffer of PCAP_MSG_LEN bytes
+ * @return out
  */
-bool pcap_error_message(const pcap_reader *r, pcap_status s, char *out, size_t outlen);
+const char *pcap_error_message(const pcap_reader *r, pcap_status s, char out[static PCAP_MSG_LEN]);
 
 /* ======================================================================
  * Layer 2: the header parsers.
@@ -348,6 +341,10 @@ const char *cksum_str(cksum_status s);
 
 /* ---------------- Formatting ---------------- */
 
+/* The formatters cannot fail: each writes into a buffer whose size is the
+ * named constant for the longest possible result, and builds the text
+ * itself without snprintf. */
+
 #define MAC_STR_LEN 18       /**< "xx:xx:xx:xx:xx:xx" and the terminator */
 #define IPV4_STR_LEN 16      /**< "255.255.255.255" and the terminator */
 #define TCP_FLAGS_STR_LEN 9  /**< "FSRPUEW." and the terminator */
@@ -355,19 +352,25 @@ const char *cksum_str(cksum_status s);
 /**
  * @brief Six lowercase hex pairs separated by colons.
  * @param mac 6 bytes
- * @return true if it fit in out
+ * @param out a buffer of MAC_STR_LEN bytes
+ * @return out
  */
-bool fmt_mac(const uint8_t *mac, char *out, size_t outlen);
+const char *fmt_mac(const uint8_t mac[static 6], char out[static MAC_STR_LEN]);
 
-/** @brief Dotted quad. @return true if it fit in out */
-bool fmt_ipv4(uint32_t addr, char *out, size_t outlen);
+/**
+ * @brief Dotted quad.
+ * @param out a buffer of IPV4_STR_LEN bytes
+ * @return out
+ */
+const char *fmt_ipv4(uint32_t addr, char out[static IPV4_STR_LEN]);
 
 /**
  * @brief The letters F S R P U E W for each flag set, in that order, then
  * "." if ACK is set; "none" if no flag at all is set.
- * @return true if it fit in out
+ * @param out a buffer of TCP_FLAGS_STR_LEN bytes
+ * @return out
  */
-bool fmt_tcp_flags(uint8_t flags, char *out, size_t outlen);
+const char *fmt_tcp_flags(uint8_t flags, char out[static TCP_FLAGS_STR_LEN]);
 
 /* ======================================================================
  * Layer 3: decoding and reporting.
@@ -377,7 +380,9 @@ bool fmt_tcp_flags(uint8_t flags, char *out, size_t outlen);
  * buffer), and writes the report to a FILE *.
  * ====================================================================== */
 
-/** Longest frame description, terminator included. The longest real one is about 125. */
+/** Room for the longest frame description, terminator included. report.c
+ * checks at compile time that the widest possible line (a TCP line, 124
+ * characters) fits. */
 #define DESC_MAX 160
 
 /** What decode_frame() found in one frame. */
@@ -401,10 +406,8 @@ typedef struct
  * @param origlen the frame's length on the wire; caplen < origlen means
  *        the snaplen cut the frame
  * @param out filled in
- * @return true; false only if formatting failed, which a correctly sized
- *         buffer rules out
  */
-bool decode_frame(const uint8_t *p, size_t caplen, uint32_t origlen, frame_result *out);
+void decode_frame(const uint8_t *p, size_t caplen, uint32_t origlen, frame_result *out);
 
 /**
  * @brief Microseconds from (sec0, usec0) to (sec, usec), borrowing from the
@@ -412,12 +415,16 @@ bool decode_frame(const uint8_t *p, size_t caplen, uint32_t origlen, frame_resul
  */
 int64_t time_diff_usec(uint32_t sec, uint32_t usec, uint32_t sec0, uint32_t usec0);
 
+/** Size of the buffer fmt_reltime() writes: "-9223372036854.775808" and the terminator. */
+#define RELTIME_STR_LEN 22
+
 /**
  * @brief Seconds with exactly six decimals, e.g. "0.021101" or "-1.000500".
- * Integer arithmetic only.
- * @return true if it fit in out
+ * Integer arithmetic only. Cannot fail: every int64_t fits in RELTIME_STR_LEN.
+ * @param out a buffer of RELTIME_STR_LEN bytes
+ * @return out
  */
-bool fmt_reltime(int64_t usec, char *out, size_t outlen);
+const char *fmt_reltime(int64_t usec, char out[static RELTIME_STR_LEN]);
 
 /** One TCP or UDP conversation, both directions. */
 typedef struct
@@ -435,6 +442,8 @@ typedef struct
   flow *v;
   size_t n;   /**< flows in use */
   size_t cap; /**< flows allocated */
+  size_t max; /**< most flows the table may hold; flow_table_init() sets the
+                   largest count whose size in bytes fits in a size_t */
 } flow_table;
 
 /** @brief Make an empty table. */
@@ -445,7 +454,8 @@ void flow_table_init(flow_table *t);
  * if it is new.
  * @param fr a result with is_flow set
  * @param origlen the frame's original length
- * @return false if memory ran out (the table is unchanged)
+ * @return false if the table already holds max flows or memory ran out
+ *         (the table is unchanged)
  */
 bool flow_table_add(flow_table *t, const frame_result *fr, uint32_t origlen);
 

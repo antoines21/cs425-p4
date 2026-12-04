@@ -73,23 +73,17 @@ static const uint8_t BE_HDR[24] = {
   0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x01, /* snaplen 96, link 1 */
 };
 
-/* ======================================================================
- * Starter code
- * ====================================================================== */
+/* Formatters write into fixed-size buffers. These check that nothing is
+ * written past the buffer: fill a larger array with GUARD bytes, format into
+ * the first n, and check the rest is untouched. */
+#define GUARD_BYTE 0x5a
+#define GUARD_LEN 8
 
-void test_get_greeting(void) {
-  char *greeting = get_greeting("Alice");
-  TEST_ASSERT_NOT_NULL(greeting);
-  TEST_ASSERT_EQUAL_STRING("Hello, Alice!", greeting);
-  free(greeting); // Free the allocated memory for the greeting
-
-  greeting = get_greeting(NULL);
-  TEST_ASSERT_NULL(greeting);
-
-  greeting = get_greeting("");
-  TEST_ASSERT_NOT_NULL(greeting);
-  TEST_ASSERT_EQUAL_STRING("Hello, !", greeting);
-  free(greeting);
+static void assert_guard(const char *buf, size_t n)
+{
+  for (size_t i = n; i < n + GUARD_LEN; i++) {
+    TEST_ASSERT_EQUAL_HEX8_MESSAGE(GUARD_BYTE, (uint8_t)buf[i], "wrote past the buffer");
+  }
 }
 
 /* ======================================================================
@@ -426,30 +420,43 @@ void test_error_message_with_frame(void)
   }
   TEST_ASSERT_EQUAL(PCAP_ERR_SHORT_REC_DATA, s);
 
-  char msg[128];
-  TEST_ASSERT_TRUE(pcap_error_message(&r, s, msg, sizeof msg));
+  char msg[PCAP_MSG_LEN];
+  TEST_ASSERT_EQUAL_PTR(msg, pcap_error_message(&r, s, msg));
   TEST_ASSERT_EQUAL_STRING("record data runs past the end of the file at frame 3", msg);
 }
 
 void test_error_message_file_header_has_no_frame(void)
 {
   pcap_reader r;
-  char msg[128];
+  char msg[PCAP_MSG_LEN];
   TEST_ASSERT_EQUAL(PCAP_ERR_SHORT_FILE_HDR, pcap_open(&r, LE_HDR, 7));
-  TEST_ASSERT_TRUE(pcap_error_message(&r, PCAP_ERR_SHORT_FILE_HDR, msg, sizeof msg));
+  pcap_error_message(&r, PCAP_ERR_SHORT_FILE_HDR, msg);
   TEST_ASSERT_EQUAL_STRING("file is shorter than the 24 byte pcap file header", msg);
 }
 
-void test_error_message_too_small_buffer(void)
+void test_error_message_longest_fits(void)
 {
+  /* Every reason with the widest frame number fits in PCAP_MSG_LEN uncut. */
+  const pcap_status all[] = {
+    PCAP_OK, PCAP_END, PCAP_ERR_SHORT_FILE_HDR, PCAP_ERR_PCAPNG, PCAP_ERR_BAD_MAGIC,
+    PCAP_ERR_BAD_VERSION, PCAP_ERR_BAD_LINKTYPE, PCAP_ERR_SHORT_REC_HDR,
+    PCAP_ERR_SHORT_REC_DATA, PCAP_ERR_CAPLEN_GT_ORIG, (pcap_status)99,
+  };
+  const char tail[] = " at frame 18446744073709551615";
   pcap_reader r;
-  char msg[8];
-  TEST_ASSERT_EQUAL(PCAP_ERR_BAD_MAGIC, pcap_open(&r, (const uint8_t *)"not a pcap file at all!!", 24));
-  TEST_ASSERT_FALSE(pcap_error_message(&r, PCAP_ERR_BAD_MAGIC, msg, sizeof msg));
-  TEST_ASSERT_EQUAL_STRING("not a p", msg); /* truncated but terminated */
-  r.frame = 12;
-  TEST_ASSERT_FALSE(pcap_error_message(&r, PCAP_ERR_SHORT_REC_HDR, msg, sizeof msg));
-  TEST_ASSERT_FALSE(pcap_error_message(&r, PCAP_ERR_SHORT_REC_HDR, NULL, 0));
+  memset(&r, 0, sizeof r);
+  r.frame = UINT64_MAX;
+  for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
+    char msg[PCAP_MSG_LEN + GUARD_LEN];
+    memset(msg, GUARD_BYTE, sizeof msg);
+    pcap_error_message(&r, all[i], msg);
+    size_t n = strlen(msg);
+    TEST_ASSERT_TRUE(n < PCAP_MSG_LEN);
+    TEST_ASSERT_TRUE(n >= sizeof tail - 1);
+    TEST_ASSERT_EQUAL_STRING(tail, msg + n - (sizeof tail - 1)); /* not cut */
+    TEST_ASSERT_EQUAL_STRING_LEN(pcap_strerror(all[i]), msg, n - (sizeof tail - 1));
+    assert_guard(msg, PCAP_MSG_LEN);
+  }
 }
 
 /* ======================================================================
@@ -971,25 +978,32 @@ void test_cksum_str(void)
 
 void test_fmt_mac(void)
 {
-  char s[MAC_STR_LEN];
-  TEST_ASSERT_TRUE(fmt_mac(ROUTER_MAC, s, sizeof s));
+  char s[MAC_STR_LEN + GUARD_LEN];
+  memset(s, GUARD_BYTE, sizeof s);
+  TEST_ASSERT_EQUAL_PTR(s, fmt_mac(ROUTER_MAC, s));
   TEST_ASSERT_EQUAL_STRING("00:22:5f:4d:5e:6f", s);
   const uint8_t bc[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-  TEST_ASSERT_TRUE(fmt_mac(bc, s, sizeof s));
+  fmt_mac(bc, s);
   TEST_ASSERT_EQUAL_STRING("ff:ff:ff:ff:ff:ff", s); /* lowercase */
-  TEST_ASSERT_FALSE(fmt_mac(bc, s, MAC_STR_LEN - 1));
+  const uint8_t mix[6] = {0x0a, 0xb0, 0x09, 0x90, 0xc3, 0x3c};
+  fmt_mac(mix, s);
+  TEST_ASSERT_EQUAL_STRING("0a:b0:09:90:c3:3c", s); /* both nibbles, leading zero kept */
+  assert_guard(s, MAC_STR_LEN);
 }
 
 void test_fmt_ipv4(void)
 {
-  char s[IPV4_STR_LEN];
-  TEST_ASSERT_TRUE(fmt_ipv4(IP_LAPTOP, s, sizeof s));
+  char s[IPV4_STR_LEN + GUARD_LEN];
+  memset(s, GUARD_BYTE, sizeof s);
+  TEST_ASSERT_EQUAL_PTR(s, fmt_ipv4(IP_LAPTOP, s));
   TEST_ASSERT_EQUAL_STRING("68.85.2.101", s);
-  TEST_ASSERT_TRUE(fmt_ipv4(0, s, sizeof s));
+  fmt_ipv4(0, s);
   TEST_ASSERT_EQUAL_STRING("0.0.0.0", s);
-  TEST_ASSERT_TRUE(fmt_ipv4(0xffffffffu, s, sizeof s));
+  fmt_ipv4(0x0a64c809u, s); /* 1, 2 and 3 digit octets, and a 0 inside 100 */
+  TEST_ASSERT_EQUAL_STRING("10.100.200.9", s);
+  fmt_ipv4(0xffffffffu, s); /* the widest: fills the buffer exactly */
   TEST_ASSERT_EQUAL_STRING("255.255.255.255", s);
-  TEST_ASSERT_FALSE(fmt_ipv4(0xffffffffu, s, IPV4_STR_LEN - 1));
+  assert_guard(s, IPV4_STR_LEN);
 }
 
 void test_fmt_tcp_flags(void)
@@ -1011,13 +1025,13 @@ void test_fmt_tcp_flags(void)
     {0xff, "FSRPUEW."},
     {(uint8_t)(0xff & ~TCP_ACK), "FSRPUEW"},
   };
-  char s[TCP_FLAGS_STR_LEN];
+  char s[TCP_FLAGS_STR_LEN + GUARD_LEN];
+  memset(s, GUARD_BYTE, sizeof s);
   for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
-    TEST_ASSERT_TRUE(fmt_tcp_flags(cases[i].flags, s, sizeof s));
+    TEST_ASSERT_EQUAL_PTR(s, fmt_tcp_flags(cases[i].flags, s));
     TEST_ASSERT_EQUAL_STRING(cases[i].want, s);
   }
-  TEST_ASSERT_FALSE(fmt_tcp_flags(0xff, s, TCP_FLAGS_STR_LEN - 1));
-  TEST_ASSERT_FALSE(fmt_tcp_flags(0, s, 4));
+  assert_guard(s, TCP_FLAGS_STR_LEN); /* "FSRPUEW." filled it exactly */
 }
 
 /* ======================================================================
@@ -1178,7 +1192,7 @@ void test_decode_malformed_capture_frames(void)
     want[wl] = '\0';
 
     frame_result fr;
-    TEST_ASSERT_TRUE(decode_frame(MAL_ALL[i].f, MAL_ALL[i].n, (uint32_t)MAL_ALL[i].n, &fr));
+    decode_frame(MAL_ALL[i].f, MAL_ALL[i].n, (uint32_t)MAL_ALL[i].n, &fr);
     TEST_ASSERT_EQUAL_STRING(want, fr.desc);
     TEST_ASSERT_EQUAL(i == 18 || i == 21, fr.is_flow); /* frames 19 and 22 */
     line = nl + 1;
@@ -1208,7 +1222,7 @@ void test_decode_real_frames(void)
   };
   for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
     frame_result fr;
-    TEST_ASSERT_TRUE(decode_frame(cases[i].f, cases[i].n, cases[i].orig, &fr));
+    decode_frame(cases[i].f, cases[i].n, cases[i].orig, &fr);
     TEST_ASSERT_EQUAL_STRING(cases[i].want, fr.desc);
   }
 }
@@ -1216,7 +1230,7 @@ void test_decode_real_frames(void)
 void test_decode_flow_fields(void)
 {
   frame_result fr;
-  TEST_ASSERT_TRUE(decode_frame(FRAME(DITL_10_TCP_SYN), 66, &fr));
+  decode_frame(FRAME(DITL_10_TCP_SYN), 66, &fr);
   TEST_ASSERT_TRUE(fr.is_flow);
   TEST_ASSERT_EQUAL_UINT8(IPPROTO_NUM_TCP, fr.proto);
   TEST_ASSERT_EQUAL_HEX32(IP_LAPTOP, fr.src);
@@ -1224,12 +1238,12 @@ void test_decode_flow_fields(void)
   TEST_ASSERT_EQUAL_UINT16(49152, fr.sport);
   TEST_ASSERT_EQUAL_UINT16(80, fr.dport);
 
-  TEST_ASSERT_TRUE(decode_frame(FRAME(DITL_8_DNS_QUERY), 74, &fr));
+  decode_frame(FRAME(DITL_8_DNS_QUERY), 74, &fr);
   TEST_ASSERT_TRUE(fr.is_flow);
   TEST_ASSERT_EQUAL_UINT8(IPPROTO_NUM_UDP, fr.proto);
   TEST_ASSERT_EQUAL_UINT16(53, fr.dport);
 
-  TEST_ASSERT_TRUE(decode_frame(FRAME(DITL_7_ARP_REPLY), 60, &fr));
+  decode_frame(FRAME(DITL_7_ARP_REPLY), 60, &fr);
   TEST_ASSERT_FALSE(fr.is_flow);
 }
 
@@ -1238,7 +1252,7 @@ void test_decode_ipv6_and_no_flags(void)
   uint8_t v6[14] = {0};
   v6[12] = 0x86; v6[13] = 0xdd;
   frame_result fr;
-  TEST_ASSERT_TRUE(decode_frame(v6, sizeof v6, sizeof v6, &fr));
+  decode_frame(v6, sizeof v6, sizeof v6, &fr);
   TEST_ASSERT_EQUAL_STRING("Ethernet type=0x86dd", fr.desc);
   TEST_ASSERT_FALSE(fr.is_flow);
 
@@ -1247,7 +1261,7 @@ void test_decode_ipv6_and_no_flags(void)
   memcpy(f, MAL_22, sizeof f);
   f[47] = 0x00;                 /* flags: none */
   f[51] = (uint8_t)(f[51] + 2); /* checksum 0x8407 -> 0x8409 */
-  TEST_ASSERT_TRUE(decode_frame(f, sizeof f, sizeof f, &fr));
+  decode_frame(f, sizeof f, sizeof f, &fr);
   TEST_ASSERT_EQUAL_STRING(
     "TCP 10.0.0.1:5000 > 10.0.0.2:80 [none] seq=1 ack=0 win=1024 len=0 cksum=ok", fr.desc);
 }
@@ -1256,13 +1270,13 @@ void test_decode_snapped_flag_comes_from_lengths(void)
 {
   frame_result fr;
   /* The same 47 bytes: total length 1000 is malformed unless caplen < origlen. */
-  TEST_ASSERT_TRUE(decode_frame(FRAME(MAL_9), sizeof MAL_9, &fr));
+  decode_frame(FRAME(MAL_9), sizeof MAL_9, &fr);
   TEST_ASSERT_EQUAL_STRING("malformed IPv4", fr.desc);
-  TEST_ASSERT_TRUE(decode_frame(FRAME(MAL_9), 1014, &fr));
+  decode_frame(FRAME(MAL_9), 1014, &fr);
   /* All 13 bytes of the UDP datagram (UDP length 13) were captured, so the
    * checksum can be verified: ok, not partial. This depends on the UDP
    * checksum covering the UDP length (RFC 768) rather than the IPv4 payload
-   * length (980), which is an open decision. */
+   * length (980), as decided. */
   TEST_ASSERT_EQUAL_STRING("UDP 10.0.0.1:5000 > 10.0.0.2:6000 len=5 cksum=ok", fr.desc);
 }
 
@@ -1288,20 +1302,23 @@ void test_time_diff_usec(void)
 
 void test_fmt_reltime(void)
 {
-  char s[32];
-  TEST_ASSERT_TRUE(fmt_reltime(0, s, sizeof s));
+  char s[RELTIME_STR_LEN + GUARD_LEN];
+  memset(s, GUARD_BYTE, sizeof s);
+  TEST_ASSERT_EQUAL_PTR(s, fmt_reltime(0, s));
   TEST_ASSERT_EQUAL_STRING("0.000000", s);
-  TEST_ASSERT_TRUE(fmt_reltime(21101, s, sizeof s));
+  fmt_reltime(21101, s);
   TEST_ASSERT_EQUAL_STRING("0.021101", s);
-  TEST_ASSERT_TRUE(fmt_reltime(1204511, s, sizeof s));
+  fmt_reltime(1204511, s);
   TEST_ASSERT_EQUAL_STRING("1.204511", s);
-  TEST_ASSERT_TRUE(fmt_reltime(1000000, s, sizeof s));
+  fmt_reltime(1000000, s);
   TEST_ASSERT_EQUAL_STRING("1.000000", s);
-  TEST_ASSERT_TRUE(fmt_reltime(-500, s, sizeof s));
+  fmt_reltime(-500, s);
   TEST_ASSERT_EQUAL_STRING("-0.000500", s);
-  TEST_ASSERT_TRUE(fmt_reltime(INT64_MIN, s, sizeof s));
+  fmt_reltime(INT64_MAX, s);
+  TEST_ASSERT_EQUAL_STRING("9223372036854.775807", s);
+  fmt_reltime(INT64_MIN, s); /* the widest: fills the buffer exactly */
   TEST_ASSERT_EQUAL_STRING("-9223372036854.775808", s);
-  TEST_ASSERT_FALSE(fmt_reltime(1204511, s, 8)); /* needs 9 */
+  assert_guard(s, RELTIME_STR_LEN);
 }
 
 /* ======================================================================
@@ -1399,6 +1416,31 @@ void test_flow_table_grows_and_keeps_order(void)
   }
   TEST_ASSERT_EQUAL_UINT64(2, t.v[37].packets);
   TEST_ASSERT_EQUAL_UINT64(160, t.v[37].bytes);
+  flow_table_free(&t);
+}
+
+void test_flow_table_limit(void)
+{
+  flow_table t;
+  flow_table_init(&t);
+  TEST_ASSERT_EQUAL_size_t(SIZE_MAX / sizeof(flow), t.max);
+  /* A limit that is not a multiple of the growth: capacity goes 8, then 10 (not 16). */
+  t.max = 10;
+  for (uint16_t i = 0; i < 10; i++) {
+    frame_result fr = flow_fr(17, IP_LAPTOP, (uint16_t)(2000 + i), IP_ROUTER, 53);
+    TEST_ASSERT_TRUE(flow_table_add(&t, &fr, 70));
+  }
+  TEST_ASSERT_EQUAL_size_t(10, t.n);
+  TEST_ASSERT_EQUAL_size_t(10, t.cap);
+  /* Full: a new flow is refused and the table is unchanged ... */
+  frame_result extra = flow_fr(17, IP_LAPTOP, 3000, IP_ROUTER, 53);
+  TEST_ASSERT_FALSE(flow_table_add(&t, &extra, 70));
+  TEST_ASSERT_EQUAL_size_t(10, t.n);
+  /* ... but packets of existing flows are still counted. */
+  frame_result back = flow_fr(17, IP_ROUTER, 53, IP_LAPTOP, 2009);
+  TEST_ASSERT_TRUE(flow_table_add(&t, &back, 90));
+  TEST_ASSERT_EQUAL_UINT64(2, t.v[9].packets);
+  TEST_ASSERT_EQUAL_UINT64(160, t.v[9].bytes);
   flow_table_free(&t);
 }
 
@@ -1577,7 +1619,6 @@ void test_report_write_errors(void)
 
 int main(void) {
   UNITY_BEGIN();
-  RUN_TEST(test_get_greeting);
 
   RUN_TEST(test_get_u16_both_orders);
   RUN_TEST(test_get_u32_both_orders);
@@ -1605,7 +1646,7 @@ int main(void) {
   RUN_TEST(test_strerror_every_status);
   RUN_TEST(test_error_message_with_frame);
   RUN_TEST(test_error_message_file_header_has_no_frame);
-  RUN_TEST(test_error_message_too_small_buffer);
+  RUN_TEST(test_error_message_longest_fits);
 
   RUN_TEST(test_eth_short);
   RUN_TEST(test_eth_exactly_14_bytes);
@@ -1662,6 +1703,7 @@ int main(void) {
   RUN_TEST(test_flow_first_seen_from_server_side);
   RUN_TEST(test_flow_distinct_keys);
   RUN_TEST(test_flow_table_grows_and_keeps_order);
+  RUN_TEST(test_flow_table_limit);
   RUN_TEST(test_flow_table_print);
   RUN_TEST(test_report_malformed_capture_matches_expected);
   RUN_TEST(test_report_small_capture);
