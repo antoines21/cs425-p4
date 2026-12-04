@@ -1,8 +1,8 @@
-# Project 4 - pcap Parser
+# P4 - Packet Capture and Analysis
 
-- Name: TODO
-- Email: TODO
-- Class: TODO
+- Name: Antoine Sabatier
+- Email: antoinesabatier@u.boisestate.edu
+- Class: CS425-001
 
 `myapp` reads a classic pcap capture and prints one line per frame (Ethernet, ARP, IPv4, TCP, UDP), then a summary of the TCP and UDP flows. Every length comes from the headers, every byte is checked before it is read, and a broken capture gets exit code 2 with a message saying where the problem is.
 
@@ -40,11 +40,13 @@ The program is three layers, each allowed to use only the one below it. All thre
 
 | Flow                                         | Our packets | Our bytes | Wireshark packets | Wireshark bytes |
 |----------------------------------------------|------------:|----------:|------------------:|----------------:|
-| UDP 0.0.0.0:68 <> 255.255.255.255:67         | 2           | 684       | TODO              | TODO            |
-| UDP 68.85.2.1:67 <> 255.255.255.255:68       | 2           | 684       | TODO              | TODO            |
-| UDP 68.85.2.101:51334 <> 68.87.71.226:53     | 2           | 164       | TODO              | TODO            |
-| TCP 68.85.2.101:49152 <> 64.233.169.105:80   | 13          | 4403      | TODO              | TODO            |
-| UDP 68.85.2.101:41337 <> 64.233.169.105:33434 | 1           | 82        | TODO              | TODO            |
+| UDP 0.0.0.0:68 <> 255.255.255.255:67         | 2           | 684       | 2                 | 684             |
+| UDP 68.85.2.1:67 <> 255.255.255.255:68       | 2           | 684       | 2                 | 684             |
+| UDP 68.85.2.101:51334 <> 68.87.71.226:53     | 2           | 164       | 2                 | 164             |
+| TCP 68.85.2.101:49152 <> 64.233.169.105:80   | 13          | 4403      | 13                | 4403            |
+| UDP 68.85.2.101:41337 <> 64.233.169.105:33434 | 1           | 82        | 1                 | 82              |
+
+Wireshark numbers are from `tshark -r p4-captures/day-in-the-life.pcap -q -z conv,udp -z conv,tcp` (TShark 5.0.0), the same data as Statistics > Conversations. Both count whole captured frames, so every flow matches.
 
 ### What I compared, and what disagreed
 
@@ -100,4 +102,8 @@ None known. Some deliberate behaviours that the spec leaves open:
 
 ## Experience
 
-TODO
+The parsing itself was the easy part. Once the headers were laid out with named offsets, each parser was a few bounds checks and some shifts. Most of the time went into the edges: the malformed-frame rules had to be applied in exactly the spec's order, and the difference between the length the headers claim and the length actually captured shows up everywhere (Ethernet padding, snapped frames, `cksum=partial`).
+
+Splitting the program into three layers that only work on buffers paid off. It meant every test could be a byte array instead of a capture file, which is how I got to full coverage without fighting I/O. The most useful lesson was that clean sanitizer runs don't prove much on their own: ASan stayed quiet over a planted over-read until the file buffer was sized exactly. Planting bugs on purpose turned out to be the quickest way to find out whether the tests and tools were actually checking anything.
+
+Comparing against tshark frame by frame was worth it too. It confirmed the output, and where tshark disagreed on `malformed.pcap` it forced me to work out why, which was always Wireshark trying to decode as much as possible while the spec stops at the first problem.
