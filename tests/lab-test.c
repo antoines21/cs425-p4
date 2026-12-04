@@ -1020,6 +1020,561 @@ void test_fmt_tcp_flags(void)
   TEST_ASSERT_FALSE(fmt_tcp_flags(0, s, 4));
 }
 
+/* ======================================================================
+ * Layer 3 helpers
+ * ====================================================================== */
+
+/* Append a record with a copy of a frame. Returns the new offset. */
+static size_t add_frame(uint8_t *buf, size_t off, byte_order o, uint32_t sec, uint32_t usec,
+                        const uint8_t *frame, uint32_t caplen, uint32_t origlen)
+{
+  put32(buf + off, sec, o);
+  put32(buf + off + 4, usec, o);
+  put32(buf + off + 8, caplen, o);
+  put32(buf + off + 12, origlen, o);
+  memcpy(buf + off + PCAP_REC_HDR_LEN, frame, caplen);
+  return off + PCAP_REC_HDR_LEN + caplen;
+}
+
+/* Read everything written to f back into buf, NUL-terminated. */
+static const char *read_back(FILE *f, char *buf, size_t size)
+{
+  TEST_ASSERT_EQUAL_INT(0, fflush(f));
+  rewind(f);
+  size_t n = fread(buf, 1, size - 1, f);
+  TEST_ASSERT_FALSE(ferror(f));
+  TEST_ASSERT_TRUE_MESSAGE(n < size - 1, "read_back buffer too small");
+  buf[n] = '\0';
+  return buf;
+}
+
+/* What run_report wrote to its two streams, and what it returned. */
+typedef struct {
+  int rc;
+  char out[8192];
+  char err[512];
+} report_run;
+
+static void run(const uint8_t *buf, size_t len, bool summary_only, report_run *rr)
+{
+  FILE *out = tmpfile();
+  FILE *err = tmpfile();
+  TEST_ASSERT_NOT_NULL(out);
+  TEST_ASSERT_NOT_NULL(err);
+  rr->rc = run_report(buf, len, summary_only, out, err);
+  read_back(out, rr->out, sizeof rr->out);
+  read_back(err, rr->err, sizeof rr->err);
+  TEST_ASSERT_EQUAL_INT(0, fclose(out));
+  TEST_ASSERT_EQUAL_INT(0, fclose(err));
+}
+
+/* MAL_22 with source and destination swapped (address and port). Swapping
+ * leaves both checksums valid: a ones' complement sum does not depend on order. */
+static void reverse_mal22(uint8_t f[54])
+{
+  memcpy(f, MAL_22, 54);
+  for (int i = 0; i < 4; i++) {
+    uint8_t t = f[26 + i]; f[26 + i] = f[30 + i]; f[30 + i] = t;
+  }
+  for (int i = 0; i < 2; i++) {
+    uint8_t t = f[34 + i]; f[34 + i] = f[36 + i]; f[36 + i] = t;
+  }
+}
+
+/* malformed.txt as the assignment ships it. */
+static const char MALFORMED_TXT[] =
+  "1 0.000000 malformed Ethernet\n"
+  "2 0.001000 malformed ARP\n"
+  "3 0.002000 malformed ARP\n"
+  "4 0.003000 ARP op=3\n"
+  "5 0.004000 malformed IPv4\n"
+  "6 0.005000 malformed IPv4\n"
+  "7 0.006000 malformed IPv4\n"
+  "8 0.007000 malformed IPv4\n"
+  "9 0.008000 malformed IPv4\n"
+  "10 0.009000 IPv4 10.0.0.1 > 10.0.0.2 proto=17 bad-header-cksum\n"
+  "11 0.010000 IPv4 10.0.0.1 > 10.0.0.2 proto=17 fragment\n"
+  "12 0.011000 IPv4 10.0.0.1 > 10.0.0.2 proto=17 fragment\n"
+  "13 0.012000 malformed TCP\n"
+  "14 0.013000 malformed TCP\n"
+  "15 0.014000 malformed TCP\n"
+  "16 0.015000 malformed UDP\n"
+  "17 0.016000 malformed UDP\n"
+  "18 0.017000 malformed UDP\n"
+  "19 0.018000 UDP 10.0.0.1:5000 > 10.0.0.2:6000 len=5 cksum=none\n"
+  "20 0.019000 IPv4 10.0.0.1 > 10.0.0.2 proto=47\n"
+  "21 0.020000 Ethernet type=0x0026\n"
+  "22 0.021000 TCP 10.0.0.1:5000 > 10.0.0.2:80 [S] seq=1 ack=0 win=1024 len=0 cksum=ok\n"
+  "23 0.022000 malformed IPv4\n"
+  "\n"
+  "UDP 10.0.0.1:5000 <> 10.0.0.2:6000 packets=1 bytes=47\n"
+  "TCP 10.0.0.1:5000 <> 10.0.0.2:80 packets=1 bytes=54\n";
+
+static const struct {
+  const uint8_t *f;
+  size_t n;
+} MAL_ALL[23] = {
+  {FRAME(MAL_1)},  {FRAME(MAL_2)},  {FRAME(MAL_3)},  {FRAME(MAL_4)},  {FRAME(MAL_5)},
+  {FRAME(MAL_6)},  {FRAME(MAL_7)},  {FRAME(MAL_8)},  {FRAME(MAL_9)},  {FRAME(MAL_10)},
+  {FRAME(MAL_11)}, {FRAME(MAL_12)}, {FRAME(MAL_13)}, {FRAME(MAL_14)}, {FRAME(MAL_15)},
+  {FRAME(MAL_16)}, {FRAME(MAL_17)}, {FRAME(MAL_18)}, {FRAME(MAL_19)}, {FRAME(MAL_20)},
+  {FRAME(MAL_21)}, {FRAME(MAL_22)}, {FRAME(MAL_23)},
+};
+
+/* Rebuild malformed.pcap from its 23 frames: 1 ms apart, caplen == origlen. */
+static size_t build_malformed_pcap(uint8_t *buf, byte_order o)
+{
+  size_t off = make_file_hdr(buf, o, 2, 262144, 1);
+  for (uint32_t i = 0; i < 23; i++) {
+    off = add_frame(buf, off, o, 1791129600u, i * 1000u, MAL_ALL[i].f,
+                    (uint32_t)MAL_ALL[i].n, (uint32_t)MAL_ALL[i].n);
+  }
+  return off;
+}
+
+/* A small capture: a flow in both directions (with a microsecond borrow),
+ * UDP, a malformed frame, ARP, and a snapped segment. */
+static size_t build_small_pcap(uint8_t *buf, byte_order o)
+{
+  uint8_t rev[54];
+  reverse_mal22(rev);
+  size_t off = make_file_hdr(buf, o, 2, 65535, 1);
+  off = add_frame(buf, off, o, 1000, 999900, MAL_22, 54, 54);
+  off = add_frame(buf, off, o, 1001, 100, rev, 54, 54);
+  off = add_frame(buf, off, o, 1002, 500000, MAL_19, sizeof MAL_19, sizeof MAL_19);
+  off = add_frame(buf, off, o, 1003, 0, MAL_1, sizeof MAL_1, sizeof MAL_1);
+  off = add_frame(buf, off, o, 1003, 1, DITL_7_ARP_REPLY, 60, 60);
+  off = add_frame(buf, off, o, 1003, 2, SNAP_15_TCP, sizeof SNAP_15_TCP, 1514);
+  return off;
+}
+
+static const char SMALL_FRAMES[] =
+  "1 0.000000 TCP 10.0.0.1:5000 > 10.0.0.2:80 [S] seq=1 ack=0 win=1024 len=0 cksum=ok\n"
+  "2 0.000200 TCP 10.0.0.2:80 > 10.0.0.1:5000 [S] seq=1 ack=0 win=1024 len=0 cksum=ok\n"
+  "3 1.500100 UDP 10.0.0.1:5000 > 10.0.0.2:6000 len=5 cksum=none\n"
+  "4 2.000100 malformed Ethernet\n"
+  "5 2.000101 ARP reply 68.85.2.1 is-at 00:22:5f:4d:5e:6f\n"
+  "6 2.000102 TCP 64.233.169.105:80 > 68.85.2.101:49152 [.] seq=2215467234 ack=3127851098"
+  " win=1050 len=1460 cksum=partial\n";
+static const char SMALL_FLOWS[] =
+  "TCP 10.0.0.1:5000 <> 10.0.0.2:80 packets=2 bytes=108\n"
+  "UDP 10.0.0.1:5000 <> 10.0.0.2:6000 packets=1 bytes=47\n"
+  "TCP 64.233.169.105:80 <> 68.85.2.101:49152 packets=1 bytes=1514\n";
+
+/* ======================================================================
+ * Layer 3: decode_frame
+ * ====================================================================== */
+
+void test_decode_malformed_capture_frames(void)
+{
+  /* Each description is the malformed.txt line without "<n> <time> ". */
+  const char *line = MALFORMED_TXT;
+  for (size_t i = 0; i < 23; i++) {
+    const char *desc = strchr(strchr(line, ' ') + 1, ' ') + 1;
+    const char *nl = strchr(desc, '\n');
+    char want[DESC_MAX];
+    size_t wl = (size_t)(nl - desc);
+    memcpy(want, desc, wl);
+    want[wl] = '\0';
+
+    frame_result fr;
+    TEST_ASSERT_TRUE(decode_frame(MAL_ALL[i].f, MAL_ALL[i].n, (uint32_t)MAL_ALL[i].n, &fr));
+    TEST_ASSERT_EQUAL_STRING(want, fr.desc);
+    TEST_ASSERT_EQUAL(i == 18 || i == 21, fr.is_flow); /* frames 19 and 22 */
+    line = nl + 1;
+  }
+}
+
+void test_decode_real_frames(void)
+{
+  /* Expected values cross-checked against tshark (raw seq/ack, raw window). */
+  static const struct {
+    const uint8_t *f;
+    size_t n;
+    uint32_t orig;
+    const char *want;
+  } cases[] = {
+    {FRAME(DITL_6_ARP_REQUEST), 42, "ARP request who-has 68.85.2.1 tell 68.85.2.101"},
+    {FRAME(DITL_7_ARP_REPLY), 60, "ARP reply 68.85.2.1 is-at 00:22:5f:4d:5e:6f"},
+    {FRAME(DITL_8_DNS_QUERY), 74, "UDP 68.85.2.101:51334 > 68.87.71.226:53 len=32 cksum=ok"},
+    {FRAME(DITL_10_TCP_SYN), 66,
+     "TCP 68.85.2.101:49152 > 64.233.169.105:80 [S] seq=3127851020 ack=0 win=64240 len=0 cksum=ok"},
+    {FRAME(DITL_14_TCP_ACK_PAD), 60,
+     "TCP 64.233.169.105:80 > 68.85.2.101:49152 [.] seq=2215467234 ack=3127851098 win=1050 len=0 cksum=ok"},
+    {FRAME(DITL_23_UDP_IPOPT), 82, "UDP 68.85.2.101:41337 > 64.233.169.105:33434 len=32 cksum=ok"},
+    {FRAME(SNAP_1_DHCP), 342, "UDP 0.0.0.0:68 > 255.255.255.255:67 len=300 cksum=partial"},
+    {FRAME(SNAP_15_TCP), 1514,
+     "TCP 64.233.169.105:80 > 68.85.2.101:49152 [.] seq=2215467234 ack=3127851098 win=1050 len=1460 cksum=partial"},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+    frame_result fr;
+    TEST_ASSERT_TRUE(decode_frame(cases[i].f, cases[i].n, cases[i].orig, &fr));
+    TEST_ASSERT_EQUAL_STRING(cases[i].want, fr.desc);
+  }
+}
+
+void test_decode_flow_fields(void)
+{
+  frame_result fr;
+  TEST_ASSERT_TRUE(decode_frame(FRAME(DITL_10_TCP_SYN), 66, &fr));
+  TEST_ASSERT_TRUE(fr.is_flow);
+  TEST_ASSERT_EQUAL_UINT8(IPPROTO_NUM_TCP, fr.proto);
+  TEST_ASSERT_EQUAL_HEX32(IP_LAPTOP, fr.src);
+  TEST_ASSERT_EQUAL_HEX32(IP_GOOGLE, fr.dst);
+  TEST_ASSERT_EQUAL_UINT16(49152, fr.sport);
+  TEST_ASSERT_EQUAL_UINT16(80, fr.dport);
+
+  TEST_ASSERT_TRUE(decode_frame(FRAME(DITL_8_DNS_QUERY), 74, &fr));
+  TEST_ASSERT_TRUE(fr.is_flow);
+  TEST_ASSERT_EQUAL_UINT8(IPPROTO_NUM_UDP, fr.proto);
+  TEST_ASSERT_EQUAL_UINT16(53, fr.dport);
+
+  TEST_ASSERT_TRUE(decode_frame(FRAME(DITL_7_ARP_REPLY), 60, &fr));
+  TEST_ASSERT_FALSE(fr.is_flow);
+}
+
+void test_decode_ipv6_and_no_flags(void)
+{
+  uint8_t v6[14] = {0};
+  v6[12] = 0x86; v6[13] = 0xdd;
+  frame_result fr;
+  TEST_ASSERT_TRUE(decode_frame(v6, sizeof v6, sizeof v6, &fr));
+  TEST_ASSERT_EQUAL_STRING("Ethernet type=0x86dd", fr.desc);
+  TEST_ASSERT_FALSE(fr.is_flow);
+
+  /* MAL_22 with SYN cleared; the checksum goes up by the 2 that left the sum. */
+  uint8_t f[54];
+  memcpy(f, MAL_22, sizeof f);
+  f[47] = 0x00;                 /* flags: none */
+  f[51] = (uint8_t)(f[51] + 2); /* checksum 0x8407 -> 0x8409 */
+  TEST_ASSERT_TRUE(decode_frame(f, sizeof f, sizeof f, &fr));
+  TEST_ASSERT_EQUAL_STRING(
+    "TCP 10.0.0.1:5000 > 10.0.0.2:80 [none] seq=1 ack=0 win=1024 len=0 cksum=ok", fr.desc);
+}
+
+void test_decode_snapped_flag_comes_from_lengths(void)
+{
+  frame_result fr;
+  /* The same 47 bytes: total length 1000 is malformed unless caplen < origlen. */
+  TEST_ASSERT_TRUE(decode_frame(FRAME(MAL_9), sizeof MAL_9, &fr));
+  TEST_ASSERT_EQUAL_STRING("malformed IPv4", fr.desc);
+  TEST_ASSERT_TRUE(decode_frame(FRAME(MAL_9), 1014, &fr));
+  /* All 13 bytes of the UDP datagram (UDP length 13) were captured, so the
+   * checksum can be verified: ok, not partial. This depends on the UDP
+   * checksum covering the UDP length (RFC 768) rather than the IPv4 payload
+   * length (980), which is an open decision. */
+  TEST_ASSERT_EQUAL_STRING("UDP 10.0.0.1:5000 > 10.0.0.2:6000 len=5 cksum=ok", fr.desc);
+}
+
+/* ======================================================================
+ * Layer 3: time
+ * ====================================================================== */
+
+void test_time_diff_usec(void)
+{
+  TEST_ASSERT_EQUAL_INT64(0, time_diff_usec(1000, 5, 1000, 5));
+  TEST_ASSERT_EQUAL_INT64(21101, time_diff_usec(1791129600u, 21101, 1791129600u, 0));
+  /* Borrow: 1001.000100 - 1000.999900 */
+  TEST_ASSERT_EQUAL_INT64(200, time_diff_usec(1001, 100, 1000, 999900));
+  /* Earlier than the first frame */
+  TEST_ASSERT_EQUAL_INT64(-500, time_diff_usec(1000, 0, 1000, 500));
+  TEST_ASSERT_EQUAL_INT64(-1000001, time_diff_usec(999, 999999, 1001, 0));
+  /* Extremes do not overflow */
+  TEST_ASSERT_EQUAL_INT64(4294967295LL * 1000000 + 999999,
+                          time_diff_usec(0xffffffffu, 999999, 0, 0));
+  TEST_ASSERT_EQUAL_INT64(-(4294967295LL * 1000000) - 4294967295LL,
+                          time_diff_usec(0, 0, 0xffffffffu, 0xffffffffu));
+}
+
+void test_fmt_reltime(void)
+{
+  char s[32];
+  TEST_ASSERT_TRUE(fmt_reltime(0, s, sizeof s));
+  TEST_ASSERT_EQUAL_STRING("0.000000", s);
+  TEST_ASSERT_TRUE(fmt_reltime(21101, s, sizeof s));
+  TEST_ASSERT_EQUAL_STRING("0.021101", s);
+  TEST_ASSERT_TRUE(fmt_reltime(1204511, s, sizeof s));
+  TEST_ASSERT_EQUAL_STRING("1.204511", s);
+  TEST_ASSERT_TRUE(fmt_reltime(1000000, s, sizeof s));
+  TEST_ASSERT_EQUAL_STRING("1.000000", s);
+  TEST_ASSERT_TRUE(fmt_reltime(-500, s, sizeof s));
+  TEST_ASSERT_EQUAL_STRING("-0.000500", s);
+  TEST_ASSERT_TRUE(fmt_reltime(INT64_MIN, s, sizeof s));
+  TEST_ASSERT_EQUAL_STRING("-9223372036854.775808", s);
+  TEST_ASSERT_FALSE(fmt_reltime(1204511, s, 8)); /* needs 9 */
+}
+
+/* ======================================================================
+ * Layer 3: flow table
+ * ====================================================================== */
+
+static frame_result flow_fr(uint8_t proto, uint32_t src, uint16_t sport, uint32_t dst,
+                            uint16_t dport)
+{
+  frame_result fr;
+  memset(&fr, 0, sizeof fr);
+  fr.is_flow = true;
+  fr.proto = proto;
+  fr.src = src;
+  fr.sport = sport;
+  fr.dst = dst;
+  fr.dport = dport;
+  return fr;
+}
+
+void test_flow_both_directions(void)
+{
+  flow_table t;
+  flow_table_init(&t);
+  frame_result ab = flow_fr(6, IP_LAPTOP, 49152, IP_GOOGLE, 80);
+  frame_result ba = flow_fr(6, IP_GOOGLE, 80, IP_LAPTOP, 49152);
+  TEST_ASSERT_TRUE(flow_table_add(&t, &ab, 66));
+  TEST_ASSERT_TRUE(flow_table_add(&t, &ba, 60));
+  TEST_ASSERT_TRUE(flow_table_add(&t, &ab, 54));
+  TEST_ASSERT_EQUAL_size_t(1, t.n);
+  /* Side A is the source of the first packet. */
+  TEST_ASSERT_EQUAL_HEX32(IP_LAPTOP, t.v[0].a_ip);
+  TEST_ASSERT_EQUAL_UINT16(49152, t.v[0].a_port);
+  TEST_ASSERT_EQUAL_HEX32(IP_GOOGLE, t.v[0].b_ip);
+  TEST_ASSERT_EQUAL_UINT16(80, t.v[0].b_port);
+  TEST_ASSERT_EQUAL_UINT64(3, t.v[0].packets);
+  TEST_ASSERT_EQUAL_UINT64(180, t.v[0].bytes);
+  flow_table_free(&t);
+  TEST_ASSERT_NULL(t.v);
+  TEST_ASSERT_EQUAL_size_t(0, t.n);
+  TEST_ASSERT_EQUAL_size_t(0, t.cap);
+}
+
+void test_flow_first_seen_from_server_side(void)
+{
+  flow_table t;
+  flow_table_init(&t);
+  frame_result ba = flow_fr(17, IP_GOOGLE, 53, IP_LAPTOP, 5353);
+  frame_result ab = flow_fr(17, IP_LAPTOP, 5353, IP_GOOGLE, 53);
+  TEST_ASSERT_TRUE(flow_table_add(&t, &ba, 100));
+  TEST_ASSERT_TRUE(flow_table_add(&t, &ab, 50));
+  TEST_ASSERT_EQUAL_size_t(1, t.n);
+  TEST_ASSERT_EQUAL_HEX32(IP_GOOGLE, t.v[0].a_ip); /* whoever spoke first */
+  TEST_ASSERT_EQUAL_UINT16(53, t.v[0].a_port);
+  flow_table_free(&t);
+}
+
+void test_flow_distinct_keys(void)
+{
+  flow_table t;
+  flow_table_init(&t);
+  frame_result base = flow_fr(6, IP_10_0_0_1, 5000, IP_10_0_0_2, 80);
+  frame_result udp = flow_fr(17, IP_10_0_0_1, 5000, IP_10_0_0_2, 80);       /* other protocol */
+  frame_result other_b = flow_fr(6, IP_10_0_0_1, 5000, IP_GOOGLE, 80);      /* same A, other B */
+  frame_result other_port = flow_fr(6, IP_10_0_0_2, 80, IP_10_0_0_1, 5001); /* reversed, one port off */
+  frame_result same_ends = flow_fr(6, IP_10_0_0_2, 5000, IP_10_0_0_1, 80);  /* ports not swapped */
+  frame_result rev_b_off = flow_fr(6, IP_10_0_0_2, 81, IP_10_0_0_1, 5000);  /* dst is A, src is not B */
+  TEST_ASSERT_TRUE(flow_table_add(&t, &base, 1));
+  TEST_ASSERT_TRUE(flow_table_add(&t, &udp, 1));
+  TEST_ASSERT_TRUE(flow_table_add(&t, &other_b, 1));
+  TEST_ASSERT_TRUE(flow_table_add(&t, &other_port, 1));
+  TEST_ASSERT_TRUE(flow_table_add(&t, &same_ends, 1));
+  TEST_ASSERT_TRUE(flow_table_add(&t, &rev_b_off, 1));
+  TEST_ASSERT_EQUAL_size_t(6, t.n);
+  for (size_t i = 0; i < t.n; i++) {
+    TEST_ASSERT_EQUAL_UINT64(1, t.v[i].packets);
+  }
+  flow_table_free(&t);
+}
+
+void test_flow_table_grows_and_keeps_order(void)
+{
+  flow_table t;
+  flow_table_init(&t);
+  for (uint16_t i = 0; i < 40; i++) {
+    frame_result fr = flow_fr(6, IP_LAPTOP, (uint16_t)(1000 + i), IP_GOOGLE, 80);
+    TEST_ASSERT_TRUE(flow_table_add(&t, &fr, 100));
+  }
+  frame_result back = flow_fr(6, IP_GOOGLE, 80, IP_LAPTOP, 1037);
+  TEST_ASSERT_TRUE(flow_table_add(&t, &back, 60));
+  TEST_ASSERT_EQUAL_size_t(40, t.n);
+  TEST_ASSERT_TRUE(t.cap >= 40);
+  for (uint16_t i = 0; i < 40; i++) {
+    TEST_ASSERT_EQUAL_UINT16(1000 + i, t.v[i].a_port);
+  }
+  TEST_ASSERT_EQUAL_UINT64(2, t.v[37].packets);
+  TEST_ASSERT_EQUAL_UINT64(160, t.v[37].bytes);
+  flow_table_free(&t);
+}
+
+void test_flow_table_print(void)
+{
+  flow_table t;
+  flow_table_init(&t);
+  frame_result tcp = flow_fr(6, IP_LAPTOP, 49152, IP_GOOGLE, 80);
+  frame_result udp = flow_fr(17, IP_LAPTOP, 51334, 0x445747e2u, 53);
+  TEST_ASSERT_TRUE(flow_table_add(&t, &tcp, 4000));
+  TEST_ASSERT_TRUE(flow_table_add(&t, &udp, 74));
+  TEST_ASSERT_TRUE(flow_table_add(&t, &tcp, 403));
+
+  FILE *f = tmpfile();
+  TEST_ASSERT_NOT_NULL(f);
+  TEST_ASSERT_TRUE(flow_table_print(&t, f));
+  char buf[256];
+  TEST_ASSERT_EQUAL_STRING("TCP 68.85.2.101:49152 <> 64.233.169.105:80 packets=2 bytes=4403\n"
+                           "UDP 68.85.2.101:51334 <> 68.87.71.226:53 packets=1 bytes=74\n",
+                           read_back(f, buf, sizeof buf));
+  TEST_ASSERT_EQUAL_INT(0, fclose(f));
+
+  /* An empty table prints nothing. */
+  flow_table_free(&t);
+  f = tmpfile();
+  TEST_ASSERT_NOT_NULL(f);
+  TEST_ASSERT_TRUE(flow_table_print(&t, f));
+  TEST_ASSERT_EQUAL_STRING("", read_back(f, buf, sizeof buf));
+  TEST_ASSERT_EQUAL_INT(0, fclose(f));
+}
+
+/* ======================================================================
+ * Layer 3: run_report
+ * ====================================================================== */
+
+void test_report_malformed_capture_matches_expected(void)
+{
+  static uint8_t buf[4096];
+  static report_run rr;
+  size_t len = build_malformed_pcap(buf, ORDER_LE);
+  run(buf, len, false, &rr);
+  TEST_ASSERT_EQUAL_INT(EXIT_OK, rr.rc);
+  TEST_ASSERT_EQUAL_STRING(MALFORMED_TXT, rr.out);
+  TEST_ASSERT_EQUAL_STRING("", rr.err);
+
+  /* Written by a big endian machine: the same report. */
+  len = build_malformed_pcap(buf, ORDER_BE);
+  run(buf, len, false, &rr);
+  TEST_ASSERT_EQUAL_INT(EXIT_OK, rr.rc);
+  TEST_ASSERT_EQUAL_STRING(MALFORMED_TXT, rr.out);
+}
+
+void test_report_small_capture(void)
+{
+  static uint8_t buf[1024];
+  static report_run rr;
+  char want[2048];
+  size_t len = build_small_pcap(buf, ORDER_BE);
+  run(buf, len, false, &rr);
+  TEST_ASSERT_EQUAL_INT(EXIT_OK, rr.rc);
+  TEST_ASSERT_TRUE(snprintf(want, sizeof want, "%s\n%s", SMALL_FRAMES, SMALL_FLOWS) > 0);
+  TEST_ASSERT_EQUAL_STRING(want, rr.out);
+  TEST_ASSERT_EQUAL_STRING("", rr.err);
+}
+
+void test_report_summary_only(void)
+{
+  static uint8_t buf[1024];
+  static report_run rr;
+  size_t len = build_small_pcap(buf, ORDER_LE);
+  run(buf, len, true, &rr);
+  TEST_ASSERT_EQUAL_INT(EXIT_OK, rr.rc);
+  TEST_ASSERT_EQUAL_STRING(SMALL_FLOWS, rr.out); /* no frame lines, no blank line */
+  TEST_ASSERT_EQUAL_STRING("", rr.err);
+}
+
+void test_report_truncated_capture(void)
+{
+  static uint8_t buf[1024];
+  static report_run rr;
+  size_t len = build_small_pcap(buf, ORDER_LE);
+  /* Cut in the middle of frame 6's data. */
+  run(buf, len - 10, false, &rr);
+  TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, rr.rc);
+  /* Frames 1-5 stay; no blank line, no summary. */
+  char want[2048];
+  const char *f6 = strstr(SMALL_FRAMES, "6 2.000102");
+  TEST_ASSERT_NOT_NULL(f6);
+  size_t keep = (size_t)(f6 - SMALL_FRAMES);
+  memcpy(want, SMALL_FRAMES, keep);
+  want[keep] = '\0';
+  TEST_ASSERT_EQUAL_STRING(want, rr.out);
+  TEST_ASSERT_EQUAL_STRING("myapp: record data runs past the end of the file at frame 6\n", rr.err);
+
+  /* The same with -s: nothing on stdout at all. */
+  run(buf, len - 10, true, &rr);
+  TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, rr.rc);
+  TEST_ASSERT_EQUAL_STRING("", rr.out);
+  TEST_ASSERT_EQUAL_STRING("myapp: record data runs past the end of the file at frame 6\n", rr.err);
+
+  /* Cut inside frame 2's record header (frame 1 is 16 + 54 bytes). */
+  run(buf, 24 + 70 + 5, false, &rr);
+  TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, rr.rc);
+  TEST_ASSERT_EQUAL_STRING("myapp: record header runs past the end of the file at frame 2\n", rr.err);
+}
+
+void test_report_bad_file_header(void)
+{
+  static report_run rr;
+  uint8_t ng[32] = {0x0a, 0x0d, 0x0d, 0x0a};
+  run(ng, sizeof ng, false, &rr);
+  TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, rr.rc);
+  TEST_ASSERT_EQUAL_STRING("", rr.out);
+  TEST_ASSERT_EQUAL_STRING(
+    "myapp: file is pcapng, not pcap (save it as Wireshark/tcpdump - pcap)\n", rr.err);
+
+  run(LE_HDR, 7, false, &rr);
+  TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, rr.rc);
+  TEST_ASSERT_EQUAL_STRING("", rr.out);
+  TEST_ASSERT_EQUAL_STRING("myapp: file is shorter than the 24 byte pcap file header\n", rr.err);
+}
+
+void test_report_empty_capture(void)
+{
+  static report_run rr;
+  run(LE_HDR, sizeof LE_HDR, false, &rr);
+  TEST_ASSERT_EQUAL_INT(EXIT_OK, rr.rc);
+  TEST_ASSERT_EQUAL_STRING("\n", rr.out);
+  run(LE_HDR, sizeof LE_HDR, true, &rr);
+  TEST_ASSERT_EQUAL_INT(EXIT_OK, rr.rc);
+  TEST_ASSERT_EQUAL_STRING("", rr.out);
+}
+
+void test_report_write_errors(void)
+{
+  static uint8_t buf[1024];
+  size_t len = build_small_pcap(buf, ORDER_LE);
+  char ebuf[256];
+  FILE *err;
+  FILE *out;
+
+  /* A read-only stream fails on the first write: a frame line, ... */
+  out = fopen("/dev/null", "r");
+  err = tmpfile();
+  TEST_ASSERT_NOT_NULL(out);
+  TEST_ASSERT_NOT_NULL(err);
+  TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, run_report(buf, len, false, out, err));
+  TEST_ASSERT_EQUAL_STRING("myapp: error writing output\n", read_back(err, ebuf, sizeof ebuf));
+  TEST_ASSERT_EQUAL_INT(0, fclose(err));
+  /* ... a flow line (-s), ... */
+  clearerr(out);
+  err = tmpfile();
+  TEST_ASSERT_NOT_NULL(err);
+  TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, run_report(buf, len, true, out, err));
+  TEST_ASSERT_EQUAL_STRING("myapp: error writing output\n", read_back(err, ebuf, sizeof ebuf));
+  TEST_ASSERT_EQUAL_INT(0, fclose(err));
+  /* ... or the blank line of an empty capture. */
+  clearerr(out);
+  err = tmpfile();
+  TEST_ASSERT_NOT_NULL(err);
+  TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, run_report(LE_HDR, sizeof LE_HDR, false, out, err));
+  TEST_ASSERT_EQUAL_STRING("myapp: error writing output\n", read_back(err, ebuf, sizeof ebuf));
+  TEST_ASSERT_EQUAL_INT(0, fclose(err));
+  TEST_ASSERT_EQUAL_INT(0, fclose(out));
+
+  /* A full disk: writes are buffered and succeed, the final flush fails. */
+  out = fopen("/dev/full", "w");
+  err = tmpfile();
+  TEST_ASSERT_NOT_NULL(out);
+  TEST_ASSERT_NOT_NULL(err);
+  TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, run_report(buf, len, false, out, err));
+  TEST_ASSERT_EQUAL_STRING("myapp: error writing output\n", read_back(err, ebuf, sizeof ebuf));
+  TEST_ASSERT_EQUAL_INT(0, fclose(err));
+  (void)fclose(out); /* fails again on /dev/full, as expected */
+}
+
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(test_get_greeting);
@@ -1095,5 +1650,25 @@ int main(void) {
   RUN_TEST(test_fmt_mac);
   RUN_TEST(test_fmt_ipv4);
   RUN_TEST(test_fmt_tcp_flags);
+
+  RUN_TEST(test_decode_malformed_capture_frames);
+  RUN_TEST(test_decode_real_frames);
+  RUN_TEST(test_decode_flow_fields);
+  RUN_TEST(test_decode_ipv6_and_no_flags);
+  RUN_TEST(test_decode_snapped_flag_comes_from_lengths);
+  RUN_TEST(test_time_diff_usec);
+  RUN_TEST(test_fmt_reltime);
+  RUN_TEST(test_flow_both_directions);
+  RUN_TEST(test_flow_first_seen_from_server_side);
+  RUN_TEST(test_flow_distinct_keys);
+  RUN_TEST(test_flow_table_grows_and_keeps_order);
+  RUN_TEST(test_flow_table_print);
+  RUN_TEST(test_report_malformed_capture_matches_expected);
+  RUN_TEST(test_report_small_capture);
+  RUN_TEST(test_report_summary_only);
+  RUN_TEST(test_report_truncated_capture);
+  RUN_TEST(test_report_bad_file_header);
+  RUN_TEST(test_report_empty_capture);
+  RUN_TEST(test_report_write_errors);
   return UNITY_END();
 }

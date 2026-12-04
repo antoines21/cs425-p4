@@ -4,10 +4,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 /** * @brief Returns a greeting message.
  *
- * Starter-code function, kept until main.c is rewritten in layer 3.
+ * Starter-code function, not used by the program. Kept (with its test)
+ * until a decision is made about removing starter code.
  * The string is allocated with malloc and should be freed by the caller.
  * @param name The name to include in the greeting.
  * @return A greeting string.
@@ -366,5 +368,113 @@ bool fmt_ipv4(uint32_t addr, char *out, size_t outlen);
  * @return true if it fit in out
  */
 bool fmt_tcp_flags(uint8_t flags, char *out, size_t outlen);
+
+/* ======================================================================
+ * Layer 3: decoding and reporting.
+ *
+ * Walks each frame down the stack with the layer 2 parsers, keeps the
+ * flow table (the only allocation in the program besides main's file
+ * buffer), and writes the report to a FILE *.
+ * ====================================================================== */
+
+/** Longest frame description, terminator included. The longest real one is about 125. */
+#define DESC_MAX 160
+
+/** What decode_frame() found in one frame. */
+typedef struct
+{
+  char desc[DESC_MAX]; /**< the line after "<n> <time> ", without the newline */
+  bool is_flow;        /**< true when desc is a TCP or UDP line */
+  uint8_t proto;       /**< 6 or 17 when is_flow */
+  uint32_t src, dst;   /**< addresses when is_flow */
+  uint16_t sport, dport;
+} frame_result;
+
+/**
+ * @brief Walk one frame down the stack and describe it in one line.
+ *
+ * Applies the "what counts as malformed" checks in the spec's order and
+ * stops at the first problem.
+ *
+ * @param p the frame's captured bytes
+ * @param caplen bytes at p
+ * @param origlen the frame's length on the wire; caplen < origlen means
+ *        the snaplen cut the frame
+ * @param out filled in
+ * @return true; false only if formatting failed, which a correctly sized
+ *         buffer rules out
+ */
+bool decode_frame(const uint8_t *p, size_t caplen, uint32_t origlen, frame_result *out);
+
+/**
+ * @brief Microseconds from (sec0, usec0) to (sec, usec), borrowing from the
+ * seconds when the microseconds go negative. May be negative.
+ */
+int64_t time_diff_usec(uint32_t sec, uint32_t usec, uint32_t sec0, uint32_t usec0);
+
+/**
+ * @brief Seconds with exactly six decimals, e.g. "0.021101" or "-1.000500".
+ * Integer arithmetic only.
+ * @return true if it fit in out
+ */
+bool fmt_reltime(int64_t usec, char *out, size_t outlen);
+
+/** One TCP or UDP conversation, both directions. */
+typedef struct
+{
+  uint8_t proto;
+  uint32_t a_ip, b_ip;     /**< side A is the source of the first packet seen */
+  uint16_t a_port, b_port;
+  uint64_t packets;        /**< frames that got a TCP or UDP line */
+  uint64_t bytes;          /**< sum of their original lengths */
+} flow;
+
+/** Flows in the order they were first seen. */
+typedef struct
+{
+  flow *v;
+  size_t n;   /**< flows in use */
+  size_t cap; /**< flows allocated */
+} flow_table;
+
+/** @brief Make an empty table. */
+void flow_table_init(flow_table *t);
+
+/**
+ * @brief Count a frame with a TCP or UDP line in its flow, adding the flow
+ * if it is new.
+ * @param fr a result with is_flow set
+ * @param origlen the frame's original length
+ * @return false if memory ran out (the table is unchanged)
+ */
+bool flow_table_add(flow_table *t, const frame_result *fr, uint32_t origlen);
+
+/** @brief Free the table's memory and make it empty again. */
+void flow_table_free(flow_table *t);
+
+/**
+ * @brief Write one line per flow:
+ * "TCP 68.85.2.101:49152 <> 64.233.169.105:80 packets=13 bytes=4403".
+ * @return false if a write failed
+ */
+bool flow_table_print(const flow_table *t, FILE *out);
+
+/** Exit statuses. */
+#define EXIT_OK 0
+#define EXIT_USAGE 1
+#define EXIT_BAD_FILE 2
+
+/**
+ * @brief Run a whole in-memory capture and write the report.
+ *
+ * Writes one line per frame (unless summary_only), then a blank line
+ * (unless summary_only) and the flow lines. If the capture is not well
+ * formed, the frames before the problem stay written, a message naming
+ * the problem and the frame goes to err, and there is no summary.
+ *
+ * @return EXIT_OK, or EXIT_BAD_FILE for a bad capture, running out of
+ *         memory, or a failed write to out
+ */
+int run_report(const uint8_t *buf, size_t len, bool summary_only, FILE *out, FILE *err);
 
 #endif // LAB_H
