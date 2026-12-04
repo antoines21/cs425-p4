@@ -431,7 +431,23 @@ void test_error_message_file_header_has_no_frame(void)
   char msg[PCAP_MSG_LEN];
   TEST_ASSERT_EQUAL(PCAP_ERR_SHORT_FILE_HDR, pcap_open(&r, LE_HDR, 7));
   pcap_error_message(&r, PCAP_ERR_SHORT_FILE_HDR, msg);
-  TEST_ASSERT_EQUAL_STRING("file is shorter than the 24 byte pcap file header", msg);
+  TEST_ASSERT_EQUAL_STRING("file header: file is shorter than the 24 byte pcap header", msg);
+
+  /* Every file header error says where it is, and none fall back to a frame. */
+  const pcap_status hdr_errs[] = {
+    PCAP_ERR_SHORT_FILE_HDR, PCAP_ERR_PCAPNG, PCAP_ERR_BAD_MAGIC,
+    PCAP_ERR_BAD_VERSION, PCAP_ERR_BAD_LINKTYPE,
+  };
+  const char prefix[] = "file header: ";
+  for (size_t i = 0; i < sizeof hdr_errs / sizeof hdr_errs[0]; i++) {
+    char m[PCAP_MSG_LEN + GUARD_LEN];
+    memset(m, GUARD_BYTE, sizeof m);
+    pcap_error_message(&r, hdr_errs[i], m);
+    TEST_ASSERT_EQUAL_STRING_LEN(prefix, m, sizeof prefix - 1);
+    TEST_ASSERT_EQUAL_STRING(pcap_strerror(hdr_errs[i]), m + sizeof prefix - 1);
+    TEST_ASSERT_NULL(strstr(m, " at frame"));
+    assert_guard(m, PCAP_MSG_LEN);
+  }
 }
 
 void test_error_message_longest_fits(void)
@@ -1555,12 +1571,14 @@ void test_report_bad_file_header(void)
   TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, rr.rc);
   TEST_ASSERT_EQUAL_STRING("", rr.out);
   TEST_ASSERT_EQUAL_STRING(
-    "myapp: file is pcapng, not pcap (save it as Wireshark/tcpdump - pcap)\n", rr.err);
+    "myapp: file header: file is pcapng, not pcap (save it as Wireshark/tcpdump - pcap)\n",
+    rr.err);
 
   run(LE_HDR, 7, false, &rr);
   TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, rr.rc);
   TEST_ASSERT_EQUAL_STRING("", rr.out);
-  TEST_ASSERT_EQUAL_STRING("myapp: file is shorter than the 24 byte pcap file header\n", rr.err);
+  TEST_ASSERT_EQUAL_STRING("myapp: file header: file is shorter than the 24 byte pcap header\n",
+                           rr.err);
 }
 
 void test_report_empty_capture(void)
@@ -1572,6 +1590,39 @@ void test_report_empty_capture(void)
   run(LE_HDR, sizeof LE_HDR, true, &rr);
   TEST_ASSERT_EQUAL_INT(EXIT_OK, rr.rc);
   TEST_ASSERT_EQUAL_STRING("", rr.out);
+}
+
+void test_report_flow_cannot_be_stored(void)
+{
+  /* A table with room for one flow: frames 1 and 2 share it, and frame 3
+   * (UDP) is a second flow, so the report stops there as it would if
+   * realloc failed. */
+  static uint8_t buf[1024];
+  size_t len = build_small_pcap(buf, ORDER_LE);
+  FILE *out = tmpfile();
+  FILE *err = tmpfile();
+  TEST_ASSERT_NOT_NULL(out);
+  TEST_ASSERT_NOT_NULL(err);
+  flow_table flows;
+  flow_table_init(&flows);
+  flows.max = 1;
+  TEST_ASSERT_EQUAL_INT(EXIT_BAD_FILE, run_report_flows(buf, len, false, &flows, out, err));
+  TEST_ASSERT_EQUAL_size_t(1, flows.n);
+  TEST_ASSERT_EQUAL_UINT64(2, flows.v[0].packets);
+  flow_table_free(&flows);
+
+  /* Frames 1-3 are written (frame 3's line comes before its flow is
+   * counted), then the message, and no blank line or summary. */
+  char obuf[2048], ebuf[256], want[2048];
+  const char *f4 = strstr(SMALL_FRAMES, "4 2.000100");
+  TEST_ASSERT_NOT_NULL(f4);
+  size_t keep = (size_t)(f4 - SMALL_FRAMES);
+  memcpy(want, SMALL_FRAMES, keep);
+  want[keep] = '\0';
+  TEST_ASSERT_EQUAL_STRING(want, read_back(out, obuf, sizeof obuf));
+  TEST_ASSERT_EQUAL_STRING("myapp: out of memory\n", read_back(err, ebuf, sizeof ebuf));
+  TEST_ASSERT_EQUAL_INT(0, fclose(out));
+  TEST_ASSERT_EQUAL_INT(0, fclose(err));
 }
 
 void test_report_write_errors(void)
@@ -1711,6 +1762,7 @@ int main(void) {
   RUN_TEST(test_report_truncated_capture);
   RUN_TEST(test_report_bad_file_header);
   RUN_TEST(test_report_empty_capture);
+  RUN_TEST(test_report_flow_cannot_be_stored);
   RUN_TEST(test_report_write_errors);
   return UNITY_END();
 }

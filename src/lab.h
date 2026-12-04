@@ -22,6 +22,14 @@ typedef enum
   ORDER_BE  /**< big endian (network order): most significant byte first */
 } byte_order;
 
+/*
+ * get_u16() and get_u32() are the one exception to "every function that
+ * parses bytes takes a length". They read a fixed width (2 or 4 bytes) at p
+ * and never look further, and every caller has already checked those bytes
+ * are inside its buffer before calling. A length argument would only repeat
+ * a check the caller has just made.
+ */
+
 /**
  * @brief Read a 16-bit value from exactly 2 bytes.
  * @param p pointer to 2 bytes; the caller has checked they exist
@@ -121,9 +129,9 @@ const char *pcap_strerror(pcap_status s);
  * @brief Write the full error message for main to print, e.g.
  * "record data runs past the end of the file at frame 13".
  *
- * The frame is taken from r->frame and left out when it is 0
- * (an error in the file header). Cannot fail: the longest reason plus
- * " at frame " and a 20 digit frame number fits in PCAP_MSG_LEN.
+ * The location is " at frame N", from r->frame, or a "file header: " prefix
+ * when r->frame is 0 (no record has been reached). Cannot fail: the longest
+ * reason plus either location fits in PCAP_MSG_LEN.
  *
  * @param r the reader that returned s
  * @param s the status
@@ -487,5 +495,19 @@ bool flow_table_print(const flow_table *t, FILE *out);
  *         memory, or a failed write to out
  */
 int run_report(const uint8_t *buf, size_t len, bool summary_only, FILE *out, FILE *err);
+
+/**
+ * @brief run_report() with a flow table the caller owns.
+ *
+ * run_report() is this with a fresh table that it frees afterwards. Taking
+ * the table lets a test give it a small max and so reach the path where a
+ * flow cannot be stored, which otherwise needs realloc to fail.
+ *
+ * @param flows an initialised table; flows are added to it and it is not freed
+ * @return as run_report(); when a flow cannot be stored, "out of memory" goes
+ *         to err and the result is EXIT_BAD_FILE
+ */
+int run_report_flows(const uint8_t *buf, size_t len, bool summary_only, flow_table *flows,
+                     FILE *out, FILE *err);
 
 #endif // LAB_H

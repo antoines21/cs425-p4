@@ -356,13 +356,14 @@ static bool report_records(pcap_reader *r, flow_table *flows, bool summary_only,
     }
     if (fr.is_flow)
     {
-      /* Fails only when realloc does: the table's max is SIZE_MAX / sizeof(flow)
-       * flows, and each flow needs a frame of at least SMALLEST_FLOW_FRAME bytes. */
-      if (!flow_table_add(flows, &fr, rec.origlen)) // GCOVR_EXCL_START: realloc failure
+      /* With the default max this fails only when realloc does: each flow
+       * needs a frame of at least SMALLEST_FLOW_FRAME bytes, so the max of
+       * SIZE_MAX / sizeof(flow) flows cannot be reached first. */
+      if (!flow_table_add(flows, &fr, rec.origlen))
       {
         complain(err, "out of memory");
         return false;
-      } // GCOVR_EXCL_STOP
+      }
     }
   }
   *end = s;
@@ -377,15 +378,14 @@ static bool write_summary(const flow_table *flows, bool summary_only, FILE *out)
          fflush(out) != EOF;
 }
 
-int run_report(const uint8_t *buf, size_t len, bool summary_only, FILE *out, FILE *err)
+int run_report_flows(const uint8_t *buf, size_t len, bool summary_only, flow_table *flows,
+                     FILE *out, FILE *err)
 {
   pcap_reader r;
-  flow_table flows;
   int rc = EXIT_OK;
 
-  flow_table_init(&flows);
   pcap_status s = pcap_open(&r, buf, len);
-  if (s == PCAP_OK && !report_records(&r, &flows, summary_only, out, err, &s))
+  if (s == PCAP_OK && !report_records(&r, flows, summary_only, out, err, &s))
   {
     rc = EXIT_BAD_FILE; /* already reported */
   }
@@ -395,11 +395,19 @@ int run_report(const uint8_t *buf, size_t len, bool summary_only, FILE *out, FIL
     complain(err, pcap_error_message(&r, s, msg));
     rc = EXIT_BAD_FILE;
   }
-  else if (!write_summary(&flows, summary_only, out))
+  else if (!write_summary(flows, summary_only, out))
   {
     complain(err, "error writing output");
     rc = EXIT_BAD_FILE;
   }
+  return rc;
+}
+
+int run_report(const uint8_t *buf, size_t len, bool summary_only, FILE *out, FILE *err)
+{
+  flow_table flows;
+  flow_table_init(&flows);
+  int rc = run_report_flows(buf, len, summary_only, &flows, out, err);
   flow_table_free(&flows);
   return rc;
 }

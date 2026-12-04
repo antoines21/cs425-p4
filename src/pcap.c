@@ -150,7 +150,7 @@ const char *pcap_strerror(pcap_status s)
   case PCAP_END:
     return "end of file";
   case PCAP_ERR_SHORT_FILE_HDR:
-    return "file is shorter than the 24 byte pcap file header";
+    return "file is shorter than the 24 byte pcap header";
   case PCAP_ERR_PCAPNG:
     return "file is pcapng, not pcap (save it as Wireshark/tcpdump - pcap)";
   case PCAP_ERR_BAD_MAGIC:
@@ -174,7 +174,7 @@ const char *pcap_error_message(const pcap_reader *r, pcap_status s, char out[sta
   int n;
   if (r->frame == 0)
   {
-    n = snprintf(out, PCAP_MSG_LEN, "%s", pcap_strerror(s));
+    n = snprintf(out, PCAP_MSG_LEN, "file header: %s", pcap_strerror(s));
   }
   else
   {
