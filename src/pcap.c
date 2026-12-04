@@ -11,6 +11,19 @@
 #define PCAP_SUPPORTED_MAJOR 2u
 #define LINKTYPE_ETHERNET 1u
 
+/* File header layout: byte offsets of the fields the reader uses. */
+#define FH_OFF_MAGIC 0
+#define FH_OFF_VER_MAJOR 4
+#define FH_OFF_VER_MINOR 6
+#define FH_OFF_SNAPLEN 16
+#define FH_OFF_LINKTYPE 20
+
+/* Record header layout. */
+#define RH_OFF_TS_SEC 0
+#define RH_OFF_TS_USEC 4
+#define RH_OFF_CAPLEN 8
+#define RH_OFF_ORIGLEN 12
+
 uint16_t get_u16(const uint8_t *p, byte_order o)
 {
   uint16_t b0 = p[0];
@@ -54,11 +67,11 @@ pcap_status pcap_open(pcap_reader *r, const uint8_t *buf, size_t len)
     return PCAP_ERR_SHORT_FILE_HDR;
   }
 
-  if (get_u32(buf, ORDER_LE) == PCAP_MAGIC)
+  if (get_u32(buf + FH_OFF_MAGIC, ORDER_LE) == PCAP_MAGIC)
   {
     r->order = ORDER_LE;
   }
-  else if (get_u32(buf, ORDER_BE) == PCAP_MAGIC)
+  else if (get_u32(buf + FH_OFF_MAGIC, ORDER_BE) == PCAP_MAGIC)
   {
     r->order = ORDER_BE;
   }
@@ -67,10 +80,10 @@ pcap_status pcap_open(pcap_reader *r, const uint8_t *buf, size_t len)
     return PCAP_ERR_BAD_MAGIC;
   }
 
-  r->ver_major = get_u16(buf + 4, r->order);
-  r->ver_minor = get_u16(buf + 6, r->order);
-  r->snaplen = get_u32(buf + 16, r->order);
-  r->linktype = get_u32(buf + 20, r->order);
+  r->ver_major = get_u16(buf + FH_OFF_VER_MAJOR, r->order);
+  r->ver_minor = get_u16(buf + FH_OFF_VER_MINOR, r->order);
+  r->snaplen = get_u32(buf + FH_OFF_SNAPLEN, r->order);
+  r->linktype = get_u32(buf + FH_OFF_LINKTYPE, r->order);
 
   if (r->ver_major != PCAP_SUPPORTED_MAJOR)
   {
@@ -102,10 +115,10 @@ pcap_status pcap_next(pcap_reader *r, pcap_record *rec)
   }
 
   const uint8_t *h = r->buf + r->off;
-  uint32_t ts_sec = get_u32(h, r->order);
-  uint32_t ts_usec = get_u32(h + 4, r->order);
-  uint32_t caplen = get_u32(h + 8, r->order);
-  uint32_t origlen = get_u32(h + 12, r->order);
+  uint32_t ts_sec = get_u32(h + RH_OFF_TS_SEC, r->order);
+  uint32_t ts_usec = get_u32(h + RH_OFF_TS_USEC, r->order);
+  uint32_t caplen = get_u32(h + RH_OFF_CAPLEN, r->order);
+  uint32_t origlen = get_u32(h + RH_OFF_ORIGLEN, r->order);
   remaining -= PCAP_REC_HDR_LEN;
 
   if ((size_t)caplen > remaining)

@@ -1,7 +1,11 @@
 /*
  * Command line, reading the file into memory, and handing it to layer 3.
  */
-#define _POSIX_C_SOURCE 200809L /* getopt with -std=c11 */
+/* getopt, optind and opterr are POSIX, not ISO C. Asking for POSIX.1-2008
+ * declares them under any -std (gnu17, c11, c23), and on glibc it also selects
+ * the POSIX getopt, which stops at the first operand instead of reordering
+ * argv the GNU way. Must come before any #include. */
+#define _POSIX_C_SOURCE 200809L
 
 #include "lab.h"
 
@@ -35,7 +39,56 @@ static void complain(const char *fmt, ...)
   va_end(ap);
 }
 
-/* Read all of path into a malloc'd buffer. On failure print why and return false. */
+/* Read in chunks rather than trusting a file size from fseek/ftell, so a
+ * pipe or a file that changes while being read is still handled. */
+#define READ_CHUNK ((size_t)64 * 1024)
+
+/* Double the buffer (starting at READ_CHUNK). On failure print why and leave
+ * the buffer as it was. */
+static bool grow(uint8_t **buf, size_t *cap, const char *path)
+{
+  size_t ncap = *cap == 0 ? READ_CHUNK : *cap * 2;
+  if (ncap < *cap)
+  {
+    complain("%s is too large", path);
+    return false;
+  }
+  uint8_t *nb = realloc(*buf, ncap);
+  if (nb == NULL)
+  {
+    complain("out of memory reading %s", path);
+    return false;
+  }
+  *buf = nb;
+  *cap = ncap;
+  return true;
+}
+
+/* Read the rest of f into *buf. On failure print why and return false. */
+static bool read_all(FILE *f, const char *path, uint8_t **buf, size_t *len, size_t *cap)
+{
+  for (;;)
+  {
+    if (*len == *cap && !grow(buf, cap, path))
+    {
+      return false;
+    }
+    size_t n = fread(*buf + *len, 1, *cap - *len, f);
+    *len += n;
+    if (n == 0)
+    {
+      if (ferror(f))
+      {
+        complain("cannot read %s: %s", path, strerror(errno));
+        return false;
+      }
+      return true; /* end of file */
+    }
+  }
+}
+
+/* Read all of path into a malloc'd buffer of exactly its size. On failure
+ * print why and return false. */
 static bool read_file(const char *path, uint8_t **out, size_t *outlen)
 {
   FILE *f = fopen(path, "rb");
@@ -48,42 +101,7 @@ static bool read_file(const char *path, uint8_t **out, size_t *outlen)
   uint8_t *buf = NULL;
   size_t len = 0;
   size_t cap = 0;
-  bool ok = true;
-
-  for (;;)
-  {
-    if (len == cap)
-    {
-      size_t ncap = cap == 0 ? (size_t)65536 : cap * 2;
-      if (ncap < cap)
-      {
-        complain("%s is too large", path);
-        ok = false;
-        break;
-      }
-      uint8_t *nb = realloc(buf, ncap);
-      if (nb == NULL)
-      {
-        complain("out of memory reading %s", path);
-        ok = false;
-        break;
-      }
-      buf = nb;
-      cap = ncap;
-    }
-    size_t n = fread(buf + len, 1, cap - len, f);
-    len += n;
-    if (n == 0)
-    {
-      if (ferror(f))
-      {
-        complain("cannot read %s: %s", path, strerror(errno));
-        ok = false;
-      }
-      break; /* end of file or error */
-    }
-  }
-
+  bool ok = read_all(f, path, &buf, &len, &cap);
   if (fclose(f) != 0 && ok)
   {
     complain("cannot close %s: %s", path, strerror(errno));

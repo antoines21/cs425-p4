@@ -158,6 +158,7 @@ typedef enum
   HDR_UDP_LEN_PAST_PAYLOAD    /**< UDP length longer than the IPv4 payload */
 } hdr_status;
 
+#define MAC_LEN 6
 #define ETH_HDR_LEN 14
 #define ARP_LEN 28
 #define IPV4_MIN_HDR_LEN 20
@@ -184,8 +185,8 @@ typedef enum
 /** An Ethernet II header. */
 typedef struct
 {
-  uint8_t dst[6];
-  uint8_t src[6];
+  uint8_t dst[MAC_LEN];
+  uint8_t src[MAC_LEN];
   uint16_t type;          /**< EtherType */
   const uint8_t *payload; /**< the bytes after the 14 byte header */
   size_t payload_len;     /**< captured bytes after the header (padding included) */
@@ -197,9 +198,9 @@ typedef struct
   uint16_t htype, ptype;
   uint8_t hlen, plen;
   uint16_t op;
-  uint8_t sha[6]; /**< sender MAC */
+  uint8_t sha[MAC_LEN]; /**< sender MAC */
   uint32_t spa;   /**< sender IP */
-  uint8_t tha[6]; /**< target MAC */
+  uint8_t tha[MAC_LEN]; /**< target MAC */
   uint32_t tpa;   /**< target IP */
 } arp_hdr;
 
@@ -351,11 +352,11 @@ const char *cksum_str(cksum_status s);
 
 /**
  * @brief Six lowercase hex pairs separated by colons.
- * @param mac 6 bytes
+ * @param mac MAC_LEN bytes
  * @param out a buffer of MAC_STR_LEN bytes
  * @return out
  */
-const char *fmt_mac(const uint8_t mac[static 6], char out[static MAC_STR_LEN]);
+const char *fmt_mac(const uint8_t mac[static MAC_LEN], char out[static MAC_STR_LEN]);
 
 /**
  * @brief Dotted quad.

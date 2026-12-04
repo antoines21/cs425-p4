@@ -176,13 +176,15 @@ void decode_frame(const uint8_t *p, size_t caplen, uint32_t origlen, frame_resul
 
 /* ---------------- Time ---------------- */
 
+#define USEC_PER_SEC 1000000
+
 int64_t time_diff_usec(uint32_t sec, uint32_t usec, uint32_t sec0, uint32_t usec0)
 {
   /* Both parts fit easily in int64_t: |seconds| < 2^32, times 10^6 < 2^52.
    * A negative microsecond part borrows from the seconds by plain addition. */
   int64_t dsec = (int64_t)sec - (int64_t)sec0;
   int64_t dusec = (int64_t)usec - (int64_t)usec0;
-  return dsec * 1000000 + dusec;
+  return dsec * USEC_PER_SEC + dusec;
 }
 
 const char *fmt_reltime(int64_t usec, char out[static RELTIME_STR_LEN])
@@ -191,7 +193,7 @@ const char *fmt_reltime(int64_t usec, char out[static RELTIME_STR_LEN])
    * sign and the point it is at most 21 characters: it always fits. */
   uint64_t mag = usec < 0 ? (uint64_t)(-(usec + 1)) + 1u : (uint64_t)usec;
   int n = snprintf(out, RELTIME_STR_LEN, "%s%" PRIu64 ".%06" PRIu64, usec < 0 ? "-" : "",
-                   mag / 1000000u, mag % 1000000u);
+                   mag / (uint64_t)USEC_PER_SEC, mag % (uint64_t)USEC_PER_SEC);
   if (n < 0) // GCOVR_EXCL_START
   {
     out[0] = '\0'; // snprintf failed
@@ -209,7 +211,8 @@ const char *fmt_reltime(int64_t usec, char out[static RELTIME_STR_LEN])
 #define SMALLEST_FLOW_FRAME (PCAP_REC_HDR_LEN + ETH_HDR_LEN + IPV4_MIN_HDR_LEN + UDP_HDR_LEN)
 _Static_assert(sizeof(flow) < SMALLEST_FLOW_FRAME, "a flow must be smaller than its smallest frame");
 
-/* One endpoint as a single number, so a direction is two comparisons. */
+/* One endpoint as a single number (address above the 16-bit port), so
+ * matching a direction is two comparisons instead of four. */
 static uint64_t endpoint(uint32_t ip, uint16_t port)
 {
   return ((uint64_t)ip << 16) | port;
@@ -223,7 +226,8 @@ void flow_table_init(flow_table *t)
   t->max = SIZE_MAX / sizeof *t->v;
 }
 
-bool flow_table_add(flow_table *t, const frame_result *fr, uint32_t origlen)
+/* The flow fr belongs to, in either direction, or NULL if it is new. */
+static flow *flow_find(const flow_table *t, const frame_result *fr)
 {
   uint64_t s = endpoint(fr->src, fr->sport);
   uint64_t d = endpoint(fr->dst, fr->dport);
@@ -235,42 +239,57 @@ bool flow_table_add(flow_table *t, const frame_result *fr, uint32_t origlen)
     uint64_t b = endpoint(f->b_ip, f->b_port);
     if (f->proto == fr->proto && ((a == s && b == d) || (a == d && b == s)))
     {
-      f->packets++;
-      f->bytes += origlen;
-      return true;
+      return f;
     }
   }
+  return NULL;
+}
 
-  if (t->n == t->cap)
+/* Make room for one more flow. False if the table is at max or realloc fails. */
+static bool flow_table_grow(flow_table *t)
+{
+  if (t->cap >= t->max)
   {
-    if (t->cap >= t->max)
-    {
-      return false; /* full */
-    }
-    /* cap < max <= SIZE_MAX / sizeof(flow), so neither the doubling nor
-     * the multiplication below can overflow. */
-    size_t ncap = t->cap == 0 ? FLOW_TABLE_FIRST_CAP : t->cap * 2u;
-    if (ncap > t->max)
-    {
-      ncap = t->max;
-    }
-    flow *nv = realloc(t->v, ncap * sizeof *t->v);
-    if (nv == NULL) // GCOVR_EXCL_START: library call failure
+    return false; /* full */
+  }
+  /* cap < max <= SIZE_MAX / sizeof(flow), so neither the doubling nor
+   * the multiplication below can overflow. */
+  size_t ncap = t->cap == 0 ? FLOW_TABLE_FIRST_CAP : t->cap * 2u;
+  if (ncap > t->max)
+  {
+    ncap = t->max;
+  }
+  flow *nv = realloc(t->v, ncap * sizeof *t->v);
+  if (nv == NULL) // GCOVR_EXCL_START: library call failure
+  {
+    return false;
+  } // GCOVR_EXCL_STOP
+  t->v = nv;
+  t->cap = ncap;
+  return true;
+}
+
+bool flow_table_add(flow_table *t, const frame_result *fr, uint32_t origlen)
+{
+  flow *f = flow_find(t, fr);
+  if (f == NULL)
+  {
+    if (t->n == t->cap && !flow_table_grow(t))
     {
       return false;
-    } // GCOVR_EXCL_STOP
-    t->v = nv;
-    t->cap = ncap;
+    }
+    /* Side A is the source of the first packet seen. */
+    f = &t->v[t->n++];
+    f->proto = fr->proto;
+    f->a_ip = fr->src;
+    f->a_port = fr->sport;
+    f->b_ip = fr->dst;
+    f->b_port = fr->dport;
+    f->packets = 0;
+    f->bytes = 0;
   }
-
-  flow *f = &t->v[t->n++];
-  f->proto = fr->proto;
-  f->a_ip = fr->src;
-  f->a_port = fr->sport;
-  f->b_ip = fr->dst;
-  f->b_port = fr->dport;
-  f->packets = 1;
-  f->bytes = origlen;
+  f->packets++;
+  f->bytes += origlen;
   return true;
 }
 
@@ -305,70 +324,82 @@ static void complain(FILE *err, const char *what)
   (void)fprintf(err, "myapp: %s\n", what);
 }
 
+/* Print one line per record (unless summary_only) and count the flows.
+ * Stores the status that ended the walk (PCAP_END or a record error) in *end.
+ * Returns false after reporting a write error or running out of memory. */
+static bool report_records(pcap_reader *r, flow_table *flows, bool summary_only, FILE *out,
+                           FILE *err, pcap_status *end)
+{
+  pcap_record rec;
+  pcap_status s;
+  uint32_t sec0 = 0, usec0 = 0;
+
+  while ((s = pcap_next(r, &rec)) == PCAP_OK)
+  {
+    frame_result fr;
+    char when[RELTIME_STR_LEN];
+
+    if (r->frame == 1)
+    {
+      sec0 = rec.ts_sec;
+      usec0 = rec.ts_usec;
+    }
+    decode_frame(rec.data, rec.caplen, rec.origlen, &fr);
+
+    if (!summary_only &&
+        fprintf(out, "%" PRIu64 " %s %s\n", r->frame,
+                fmt_reltime(time_diff_usec(rec.ts_sec, rec.ts_usec, sec0, usec0), when),
+                fr.desc) < 0)
+    {
+      complain(err, "error writing output");
+      return false;
+    }
+    if (fr.is_flow)
+    {
+      /* Fails only when realloc does: the table's max is SIZE_MAX / sizeof(flow)
+       * flows, and each flow needs a frame of at least SMALLEST_FLOW_FRAME bytes. */
+      if (!flow_table_add(flows, &fr, rec.origlen)) // GCOVR_EXCL_START: realloc failure
+      {
+        complain(err, "out of memory");
+        return false;
+      } // GCOVR_EXCL_STOP
+    }
+  }
+  *end = s;
+  return true;
+}
+
+/* The blank line (unless summary_only), the flow lines, and the final flush,
+ * which is where a buffered write error finally shows up. */
+static bool write_summary(const flow_table *flows, bool summary_only, FILE *out)
+{
+  return (summary_only || fputc('\n', out) != EOF) && flow_table_print(flows, out) &&
+         fflush(out) != EOF;
+}
+
 int run_report(const uint8_t *buf, size_t len, bool summary_only, FILE *out, FILE *err)
 {
   pcap_reader r;
-  pcap_record rec;
   flow_table flows;
   int rc = EXIT_OK;
-  uint32_t sec0 = 0, usec0 = 0;
 
   flow_table_init(&flows);
-
   pcap_status s = pcap_open(&r, buf, len);
-  if (s == PCAP_OK)
+  if (s == PCAP_OK && !report_records(&r, &flows, summary_only, out, err, &s))
   {
-    while ((s = pcap_next(&r, &rec)) == PCAP_OK)
-    {
-      frame_result fr;
-      char when[RELTIME_STR_LEN];
-
-      if (r.frame == 1)
-      {
-        sec0 = rec.ts_sec;
-        usec0 = rec.ts_usec;
-      }
-      decode_frame(rec.data, rec.caplen, rec.origlen, &fr);
-
-      if (!summary_only &&
-          fprintf(out, "%" PRIu64 " %s %s\n", r.frame,
-                  fmt_reltime(time_diff_usec(rec.ts_sec, rec.ts_usec, sec0, usec0), when),
-                  fr.desc) < 0)
-      {
-        complain(err, "error writing output");
-        rc = EXIT_BAD_FILE;
-        goto done;
-      }
-      if (fr.is_flow)
-      {
-        /* Fails only when realloc does: the table's max is SIZE_MAX / sizeof(flow)
-         * flows, and each flow needs a frame of at least 58 bytes in buf. */
-        if (!flow_table_add(&flows, &fr, rec.origlen)) // GCOVR_EXCL_START: realloc failure
-        {
-          complain(err, "out of memory");
-          rc = EXIT_BAD_FILE;
-          goto done;
-        } // GCOVR_EXCL_STOP
-      }
-    }
+    rc = EXIT_BAD_FILE; /* already reported */
   }
-
-  if (s != PCAP_END)
+  else if (s != PCAP_END)
   {
     char msg[PCAP_MSG_LEN];
     complain(err, pcap_error_message(&r, s, msg));
     rc = EXIT_BAD_FILE;
-    goto done;
   }
-
-  if ((!summary_only && fputc('\n', out) == EOF) || !flow_table_print(&flows, out) ||
-      fflush(out) == EOF)
+  else if (!write_summary(&flows, summary_only, out))
   {
     complain(err, "error writing output");
     rc = EXIT_BAD_FILE;
   }
-
-done:
   flow_table_free(&flows);
   return rc;
 }
