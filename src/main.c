@@ -94,6 +94,18 @@ static bool read_file(const char *path, uint8_t **out, size_t *outlen)
     free(buf);
     return false;
   }
+  /* Shrink to exactly the file's size, so a read past the end of the
+   * capture is outside the allocation, where AddressSanitizer and valgrind
+   * report it, instead of landing silently in unused capacity. If shrinking
+   * fails the larger buffer is still valid. */
+  if (len > 0 && len < cap)
+  {
+    uint8_t *nb = realloc(buf, len);
+    if (nb != NULL)
+    {
+      buf = nb;
+    }
+  }
   *out = buf;
   *outlen = len;
   return true;
