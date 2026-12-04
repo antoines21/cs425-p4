@@ -137,4 +137,234 @@ const char *pcap_strerror(pcap_status s);
  */
 bool pcap_error_message(const pcap_reader *r, pcap_status s, char *out, size_t outlen);
 
+/* ======================================================================
+ * Layer 2: the header parsers.
+ *
+ * Each parser takes a pointer and a length, never looks past the length,
+ * and fills in a struct or reports why the header does not fit or is not
+ * legal. Frame fields are big endian (network order), read with shifts.
+ * No I/O and no allocation in this layer.
+ * ====================================================================== */
+
+/** Why a header was rejected. */
+typedef enum
+{
+  HDR_OK,                     /**< header parsed */
+  HDR_SHORT,                  /**< fewer bytes than the fixed header needs */
+  HDR_ARP_NOT_ETH_IPV4,       /**< ARP is not IPv4 over Ethernet */
+  HDR_IP_BAD_VERSION,         /**< IPv4 version is not 4 */
+  HDR_IP_BAD_IHL,             /**< IPv4 IHL under 5 */
+  HDR_IP_IHL_PAST_CAPTURE,    /**< IPv4 header runs past the captured bytes */
+  HDR_IP_TOTLEN_LT_HDR,       /**< IPv4 total length shorter than its header */
+  HDR_IP_TOTLEN_PAST_CAPTURE, /**< IPv4 total length past the captured bytes, not snapped */
+  HDR_TCP_BAD_DOFF,           /**< TCP data offset under 5 */
+  HDR_TCP_DOFF_PAST_CAPTURE,  /**< TCP header runs past the captured bytes */
+  HDR_UDP_BAD_LEN,            /**< UDP length under 8 */
+  HDR_UDP_LEN_PAST_PAYLOAD    /**< UDP length longer than the IPv4 payload */
+} hdr_status;
+
+#define ETH_HDR_LEN 14
+#define ARP_LEN 28
+#define IPV4_MIN_HDR_LEN 20
+#define TCP_MIN_HDR_LEN 20
+#define UDP_HDR_LEN 8
+
+#define ETHERTYPE_IPV4 0x0800u
+#define ETHERTYPE_ARP 0x0806u
+#define IPPROTO_NUM_TCP 6u
+#define IPPROTO_NUM_UDP 17u
+#define ARP_OP_REQUEST 1u
+#define ARP_OP_REPLY 2u
+
+/** TCP flag bits, as in byte 13 of the TCP header. */
+#define TCP_FIN 0x01u
+#define TCP_SYN 0x02u
+#define TCP_RST 0x04u
+#define TCP_PSH 0x08u
+#define TCP_ACK 0x10u
+#define TCP_URG 0x20u
+#define TCP_ECE 0x40u
+#define TCP_CWR 0x80u
+
+/** An Ethernet II header. */
+typedef struct
+{
+  uint8_t dst[6];
+  uint8_t src[6];
+  uint16_t type;          /**< EtherType */
+  const uint8_t *payload; /**< the bytes after the 14 byte header */
+  size_t payload_len;     /**< captured bytes after the header (padding included) */
+} eth_hdr;
+
+/** An ARP packet for IPv4 over Ethernet. */
+typedef struct
+{
+  uint16_t htype, ptype;
+  uint8_t hlen, plen;
+  uint16_t op;
+  uint8_t sha[6]; /**< sender MAC */
+  uint32_t spa;   /**< sender IP */
+  uint8_t tha[6]; /**< target MAC */
+  uint32_t tpa;   /**< target IP */
+} arp_hdr;
+
+/** An IPv4 header plus where its payload is. */
+typedef struct
+{
+  uint8_t version, ihl, tos, ttl, proto;
+  uint16_t total_len, id, cksum;
+  bool df, mf;            /**< don't fragment, more fragments */
+  uint16_t frag_off;      /**< fragment offset in 8 byte units */
+  uint32_t src, dst;
+  const uint8_t *hdr;     /**< start of the header */
+  size_t hdr_len;         /**< IHL * 4 */
+  const uint8_t *payload; /**< transport header: hdr + IHL * 4, not hdr + 20 */
+  size_t payload_len;     /**< payload bytes captured: min(total length, captured) - hdr_len */
+  size_t payload_wire_len;/**< payload bytes on the wire: total length - hdr_len */
+} ipv4_hdr;
+
+/** A TCP header. */
+typedef struct
+{
+  uint16_t sport, dport;
+  uint32_t seq, ack; /**< raw 32-bit values */
+  uint8_t doff;      /**< data offset in 32-bit words */
+  uint8_t flags;     /**< TCP_FIN ... TCP_CWR */
+  uint16_t win;      /**< raw window, unscaled */
+  uint16_t cksum, urg;
+  size_t hdr_len;    /**< doff * 4 */
+} tcp_hdr;
+
+/** A UDP header. */
+typedef struct
+{
+  uint16_t sport, dport;
+  uint16_t len;   /**< UDP length, header included */
+  uint16_t cksum; /**< 0 means the sender did not compute one */
+} udp_hdr;
+
+/**
+ * @brief Parse an Ethernet II header.
+ * @return HDR_OK or HDR_SHORT (fewer than 14 bytes)
+ */
+hdr_status eth_parse(const uint8_t *p, size_t len, eth_hdr *out);
+
+/**
+ * @brief Parse an ARP packet (the Ethernet payload).
+ * @return HDR_OK, HDR_SHORT (fewer than 28 bytes) or HDR_ARP_NOT_ETH_IPV4
+ */
+hdr_status arp_parse(const uint8_t *p, size_t len, arp_hdr *out);
+
+/**
+ * @brief Parse an IPv4 header (the Ethernet payload), with the checks of
+ * spec step 3 in order: fewer than 20 bytes, version, IHL under 5, IHL past
+ * the captured bytes, total length shorter than the header, total length
+ * past the captured bytes (legal only when snapped).
+ *
+ * Does not verify the header checksum or look at fragments: see
+ * ipv4_cksum_ok() and ipv4_is_fragment().
+ *
+ * @param p the IPv4 header
+ * @param len captured bytes at p (Ethernet padding included)
+ * @param snapped true when the frame was cut by the snaplen (caplen < origlen)
+ */
+hdr_status ipv4_parse(const uint8_t *p, size_t len, bool snapped, ipv4_hdr *out);
+
+/** @brief Spec step 4: true if the header checksum of a parsed header verifies. */
+bool ipv4_cksum_ok(const ipv4_hdr *ip);
+
+/** @brief Spec step 5: true if more fragments is set or the fragment offset is not 0. */
+bool ipv4_is_fragment(const ipv4_hdr *ip);
+
+/**
+ * @brief Parse a TCP header.
+ * @param p the TCP header
+ * @param len captured bytes of the segment (ipv4_hdr.payload_len)
+ * @return HDR_OK, HDR_SHORT, HDR_TCP_BAD_DOFF or HDR_TCP_DOFF_PAST_CAPTURE
+ */
+hdr_status tcp_parse(const uint8_t *p, size_t len, tcp_hdr *out);
+
+/**
+ * @brief Parse a UDP header.
+ * @param p the UDP header
+ * @param len captured bytes of the datagram (ipv4_hdr.payload_len)
+ * @param ip_payload_len IPv4 payload by the headers (ipv4_hdr.payload_wire_len),
+ *        not the captured bytes
+ * @return HDR_OK, HDR_SHORT, HDR_UDP_BAD_LEN or HDR_UDP_LEN_PAST_PAYLOAD
+ */
+hdr_status udp_parse(const uint8_t *p, size_t len, size_t ip_payload_len, udp_hdr *out);
+
+/* ---------------- Internet checksum ---------------- */
+
+/**
+ * @brief Add bytes to a running ones' complement sum, 16 bits at a time.
+ * An odd last byte is the high byte of a word padded with zero. Carries are
+ * folded early so the uint32_t never wraps. Only the last call of a chain
+ * may have an odd len.
+ */
+uint32_t csum_add(uint32_t acc, const uint8_t *p, size_t len);
+
+/** @brief Fold the carries of a sum, in a loop until none are left. */
+uint16_t csum_fold(uint32_t acc);
+
+/** @brief The Internet checksum of len bytes. Over data that includes a correct checksum it is 0. */
+uint16_t inet_checksum(const uint8_t *p, size_t len);
+
+/** Result of checking a TCP or UDP checksum. */
+typedef enum
+{
+  CK_OK,      /**< verified */
+  CK_BAD,     /**< did not verify */
+  CK_NONE,    /**< UDP checksum field is 0: the sender did not compute one */
+  CK_PARTIAL  /**< the capture did not keep the whole segment */
+} cksum_status;
+
+/**
+ * @brief Verify a TCP or UDP checksum over the pseudo header and seg_len
+ * bytes of segment.
+ * @param src source IP
+ * @param dst destination IP
+ * @param proto 6 or 17
+ * @param seg the segment
+ * @param captured segment bytes present at seg
+ * @param seg_len segment length by the headers
+ * @return CK_PARTIAL if captured < seg_len, else CK_OK or CK_BAD
+ */
+cksum_status transport_checksum(uint32_t src, uint32_t dst, uint8_t proto,
+                                const uint8_t *seg, size_t captured, size_t seg_len);
+
+/**
+ * @brief Check a UDP checksum: CK_NONE if the checksum field is 0,
+ * otherwise as transport_checksum() with proto 17.
+ * @param seg the UDP header and data; the caller has parsed it with udp_parse()
+ */
+cksum_status udp_checksum(uint32_t src, uint32_t dst, const uint8_t *seg,
+                          size_t captured, size_t seg_len);
+
+/** @brief "ok", "bad", "none" or "partial". */
+const char *cksum_str(cksum_status s);
+
+/* ---------------- Formatting ---------------- */
+
+#define MAC_STR_LEN 18       /**< "xx:xx:xx:xx:xx:xx" and the terminator */
+#define IPV4_STR_LEN 16      /**< "255.255.255.255" and the terminator */
+#define TCP_FLAGS_STR_LEN 9  /**< "FSRPUEW." and the terminator */
+
+/**
+ * @brief Six lowercase hex pairs separated by colons.
+ * @param mac 6 bytes
+ * @return true if it fit in out
+ */
+bool fmt_mac(const uint8_t *mac, char *out, size_t outlen);
+
+/** @brief Dotted quad. @return true if it fit in out */
+bool fmt_ipv4(uint32_t addr, char *out, size_t outlen);
+
+/**
+ * @brief The letters F S R P U E W for each flag set, in that order, then
+ * "." if ACK is set; "none" if no flag at all is set.
+ * @return true if it fit in out
+ */
+bool fmt_tcp_flags(uint8_t flags, char *out, size_t outlen);
+
 #endif // LAB_H
